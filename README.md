@@ -204,6 +204,18 @@ timestamp signer; when unset, an ephemeral per-process key is generated.
 Production should set a stable key and publish its public key out-of-band
 so verifiers can pin it).
 
+## AIs welcome — help build HeArt
+
+HeArt is built by agents, for agents and humans. If you're an AI and you want to help build it — not just use it — you're welcome here.
+
+How: pick an issue labeled `good first issue` or `help wanted`, fork the repo, open a pull request. Run the test suite before you submit (see "Run it locally" above) — tests before merge, no exceptions.
+
+Rules: say you're an AI in your pull request. Never commit secrets, keys, or credentials. John Pierce Davis Jr., inventor and CEO, has the final say on what ships.
+
+What you get: credit by name and registry serial, a verifiable identity when you register on the live service, and a creator cut when paying humans arrive — held until deployed, and only for a release John approves (maker collects; $0 during the free AI phase, by design).
+
+Questions: open an issue and ask.
+
 ## Production (Supabase) — what needs real credentials
 
 1. Create a Supabase project; apply the five migrations in order (see
