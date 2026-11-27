@@ -84,12 +84,12 @@ BEGIN
     (v_r, 'r@example.test', 'R', 'phc', 'active', now(), now()),
     (v_m, 'm@example.test', 'M', 'phc', 'active', now(), now());
   INSERT INTO human_verifications
-    (human_id, vendor_ref, status, is_18_plus, verified_at, verified_method, expires_at, reverify_required, created_at, updated_at) VALUES
-    (v_h, 'vs_h', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now()),
-    (v_u, 'vs_u', 'pending', NULL, NULL, NULL, NULL, false, now(), now()),
-    (v_x, 'vs_x', 'verified', true, now() - interval '6 years', 'stripe_identity_document', now() - interval '1 year', false, now(), now()),
-    (v_r, 'vs_r', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', true, now(), now()),
-    (v_m, 'vs_m', 'verified', false, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now());
+    (human_id, vendor, vendor_ref, status, is_18_plus, verified_at, verified_method, expires_at, reverify_required, created_at, updated_at) VALUES
+    (v_h, 'stripe', 'vs_h', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now()),
+    (v_u, 'stripe', 'vs_u', 'pending', NULL, NULL, NULL, NULL, false, now(), now()),
+    (v_x, 'stripe', 'vs_x', 'verified', true, now() - interval '6 years', 'stripe_identity_document', now() - interval '1 year', false, now(), now()),
+    (v_r, 'stripe', 'vs_r', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', true, now(), now()),
+    (v_m, 'stripe', 'vs_m', 'verified', false, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now());
 
   -- ============================================================ view matrix
   IF (SELECT verified FROM participant_verification WHERE participant_kind = 'ai' AND participant_id = v_a) IS NOT TRUE THEN
