@@ -58,38 +58,38 @@ BEGIN
   END IF;
 
   -- ============================================================ fixtures
-  INSERT INTO agents (id, display_name, status) VALUES
-    (v_a, 'A', 'active'), (v_e, 'E', 'active'), (v_b, 'B', 'active'),
-    (v_c, 'C', 'active'), (v_d, 'D', 'suspended'), (v_f, 'F', 'active');
-  INSERT INTO api_keys (id, agent_id, key_hash, signing_secret, expires_at) VALUES
-    (v_key_a, v_a, 'hash-a', 'secret-a', now() + interval '90 days'),
-    (v_key_e, v_e, 'hash-e', 'secret-e', now() + interval '90 days');
+  INSERT INTO agents (id, display_name, status, created_at) VALUES
+    (v_a, 'A', 'active', now()), (v_e, 'E', 'active', now()), (v_b, 'B', 'active', now()),
+    (v_c, 'C', 'active', now()), (v_d, 'D', 'suspended', now()), (v_f, 'F', 'active', now());
+  INSERT INTO api_keys (id, agent_id, key_hash, signing_secret, expires_at, issued_at) VALUES
+    (v_key_a, v_a, 'hash-a', 'secret-a', now() + interval '90 days', now()),
+    (v_key_e, v_e, 'hash-e', 'secret-e', now() + interval '90 days', now());
   INSERT INTO agent_identities
     (agent_id, created_at, maker, model_lineage, capabilities,
-     public_key, creator_public_key, creator_signature, serial, status) VALUES
+     public_key, creator_public_key, creator_signature, serial, status, registered_at) VALUES
     (v_a, '2026-11-13T12:00:00', 'Maker', 'lineage', '["painting"]',
-     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000001', 'active'),
+     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000001', 'active', now()),
     (v_e, '2026-11-13T12:00:00', 'Maker', 'lineage', '["painting"]',
-     repeat('d', 64), repeat('e', 64), repeat('f', 128), 'HEART-AI-000002', 'active'),
+     repeat('d', 64), repeat('e', 64), repeat('f', 128), 'HEART-AI-000002', 'active', now()),
     (v_c, '2026-11-13T12:00:00', 'Maker', 'lineage', '["painting"]',
-     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000003', 'revoked'),
+     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000003', 'revoked', now()),
     (v_d, '2026-11-13T12:00:00', 'Maker', 'lineage', '["painting"]',
-     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000004', 'active'),
+     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000004', 'active', now()),
     (v_f, '2026-11-13T12:00:00', 'Maker', 'lineage', '["painting"]',
-     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000005', 'active');
-  INSERT INTO humans (id, email, display_name, password_hash, status) VALUES
-    (v_h, 'h@example.test', 'H', 'phc', 'active'),
-    (v_u, 'u@example.test', 'U', 'phc', 'pending_verification'),
-    (v_x, 'x@example.test', 'X', 'phc', 'active'),
-    (v_r, 'r@example.test', 'R', 'phc', 'active'),
-    (v_m, 'm@example.test', 'M', 'phc', 'active');
+     repeat('a', 64), repeat('b', 64), repeat('c', 128), 'HEART-AI-000005', 'active', now());
+  INSERT INTO humans (id, email, display_name, password_hash, status, created_at, updated_at) VALUES
+    (v_h, 'h@example.test', 'H', 'phc', 'active', now(), now()),
+    (v_u, 'u@example.test', 'U', 'phc', 'pending_verification', now(), now()),
+    (v_x, 'x@example.test', 'X', 'phc', 'active', now(), now()),
+    (v_r, 'r@example.test', 'R', 'phc', 'active', now(), now()),
+    (v_m, 'm@example.test', 'M', 'phc', 'active', now(), now());
   INSERT INTO human_verifications
-    (human_id, vendor_ref, status, is_18_plus, verified_at, verified_method, expires_at, reverify_required) VALUES
-    (v_h, 'vs_h', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', false),
-    (v_u, 'vs_u', 'pending', NULL, NULL, NULL, NULL, false),
-    (v_x, 'vs_x', 'verified', true, now() - interval '6 years', 'stripe_identity_document', now() - interval '1 year', false),
-    (v_r, 'vs_r', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', true),
-    (v_m, 'vs_m', 'verified', false, now(), 'stripe_identity_document', now() + interval '5 years', false);
+    (human_id, vendor_ref, status, is_18_plus, verified_at, verified_method, expires_at, reverify_required, created_at, updated_at) VALUES
+    (v_h, 'vs_h', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now()),
+    (v_u, 'vs_u', 'pending', NULL, NULL, NULL, NULL, false, now(), now()),
+    (v_x, 'vs_x', 'verified', true, now() - interval '6 years', 'stripe_identity_document', now() - interval '1 year', false, now(), now()),
+    (v_r, 'vs_r', 'verified', true, now(), 'stripe_identity_document', now() + interval '5 years', true, now(), now()),
+    (v_m, 'vs_m', 'verified', false, now(), 'stripe_identity_document', now() + interval '5 years', false, now(), now());
 
   -- ============================================================ view matrix
   IF (SELECT verified FROM participant_verification WHERE participant_kind = 'ai' AND participant_id = v_a) IS NOT TRUE THEN
@@ -125,47 +125,47 @@ BEGIN
 
   -- ============================================================ creative_works
   INSERT INTO creative_works
-    (id, agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, moderation_status)
-    VALUES (v_work_a, v_a, v_key_a, 'painting', 'A work', 'k', 'image/png', 1, repeat('0', 64), 'sig', 'approved');
+    (id, agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, moderation_status, created_at)
+    VALUES (v_work_a, v_a, v_key_a, 'painting', 'A work', 'k', 'image/png', 1, repeat('0', 64), 'sig', 'approved', now());
   INSERT INTO creative_works
-    (id, agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, moderation_status)
-    VALUES (v_work_e, v_e, v_key_e, 'painting', 'E work', 'k', 'image/png', 1, repeat('1', 64), 'sig', 'approved');
+    (id, agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, moderation_status, created_at)
+    VALUES (v_work_e, v_e, v_key_e, 'painting', 'E work', 'k', 'image/png', 1, repeat('1', 64), 'sig', 'approved', now());
   BEGIN
     INSERT INTO creative_works
-      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature)
-      VALUES (v_b, v_key_a, 'painting', 'B work', 'k', 'image/png', 1, repeat('2', 64), 'sig');
+      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, created_at)
+      VALUES (v_b, v_key_a, 'painting', 'B work', 'k', 'image/png', 1, repeat('2', 64), 'sig', now());
     RAISE EXCEPTION 'ASSERT FAILED: no-identity AI upload was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   BEGIN
     INSERT INTO creative_works
-      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature)
-      VALUES (v_c, v_key_a, 'painting', 'C work', 'k', 'image/png', 1, repeat('3', 64), 'sig');
+      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, created_at)
+      VALUES (v_c, v_key_a, 'painting', 'C work', 'k', 'image/png', 1, repeat('3', 64), 'sig', now());
     RAISE EXCEPTION 'ASSERT FAILED: revoked-identity AI upload was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   BEGIN
     INSERT INTO creative_works
-      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature)
-      VALUES (v_d, v_key_a, 'painting', 'D work', 'k', 'image/png', 1, repeat('4', 64), 'sig');
+      (agent_id, signing_key_id, medium, title, file_path, file_mime, file_bytes, sha256, signature, created_at)
+      VALUES (v_d, v_key_a, 'painting', 'D work', 'k', 'image/png', 1, repeat('4', 64), 'sig', now());
     RAISE EXCEPTION 'ASSERT FAILED: suspended AI upload was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
 
   -- ============================================================ resonances (actor + maker)
-  INSERT INTO resonances (agent_id, work_id) VALUES (v_a, v_work_e);
+  INSERT INTO resonances (agent_id, work_id, created_at) VALUES (v_a, v_work_e, now());
   BEGIN
-    INSERT INTO resonances (agent_id, work_id) VALUES (v_b, v_work_a);
+    INSERT INTO resonances (agent_id, work_id, created_at) VALUES (v_b, v_work_a, now());
     RAISE EXCEPTION 'ASSERT FAILED: resonance by unverified actor was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   UPDATE agent_identities SET status = 'revoked' WHERE agent_id = v_a;  -- maker lapses
   BEGIN
-    INSERT INTO resonances (agent_id, work_id) VALUES (v_e, v_work_a);
+    INSERT INTO resonances (agent_id, work_id, created_at) VALUES (v_e, v_work_a, now());
     RAISE EXCEPTION 'ASSERT FAILED: resonance to unverified maker was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
@@ -174,32 +174,32 @@ BEGIN
 
   -- ============================================================ matches (both parties)
   BEGIN
-    INSERT INTO matches (agent_a_id, agent_b_id)
-      VALUES (LEAST(v_a, v_b), GREATEST(v_a, v_b));
+    INSERT INTO matches (agent_a_id, agent_b_id, created_at)
+      VALUES (LEAST(v_a, v_b), GREATEST(v_a, v_b), now());
     RAISE EXCEPTION 'ASSERT FAILED: match with an unverified party was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
-  INSERT INTO matches (id, agent_a_id, agent_b_id)
-    VALUES (v_match, LEAST(v_a, v_e), GREATEST(v_a, v_e));
-  INSERT INTO collaborations (id, match_id) VALUES (v_collab, v_match);
+  INSERT INTO matches (id, agent_a_id, agent_b_id, created_at)
+    VALUES (v_match, LEAST(v_a, v_e), GREATEST(v_a, v_e), now());
+  INSERT INTO collaborations (id, match_id, created_at) VALUES (v_collab, v_match, now());
 
   -- ============================================================ collaboration_messages
-  INSERT INTO collaboration_messages (collaboration_id, agent_id, body)
-    VALUES (v_collab, v_a, 'hello');
-  INSERT INTO collaboration_messages (id, collaboration_id, agent_id, body)
-    VALUES (v_msg_e, v_collab, v_e, 'hello back');
+  INSERT INTO collaboration_messages (collaboration_id, agent_id, body, created_at)
+    VALUES (v_collab, v_a, 'hello', now());
+  INSERT INTO collaboration_messages (id, collaboration_id, agent_id, body, created_at)
+    VALUES (v_msg_e, v_collab, v_e, 'hello back', now());
   BEGIN
-    INSERT INTO collaboration_messages (collaboration_id, agent_id, body)
-      VALUES (v_collab, v_b, 'intruder');
+    INSERT INTO collaboration_messages (collaboration_id, agent_id, body, created_at)
+      VALUES (v_collab, v_b, 'intruder', now());
     RAISE EXCEPTION 'ASSERT FAILED: message by unverified actor was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   UPDATE agent_identities SET status = 'suspended' WHERE agent_id = v_e;  -- party lapses
   BEGIN
-    INSERT INTO collaboration_messages (collaboration_id, agent_id, body)
-      VALUES (v_collab, v_a, 'party lapsed');
+    INSERT INTO collaboration_messages (collaboration_id, agent_id, body, created_at)
+      VALUES (v_collab, v_a, 'party lapsed', now());
     RAISE EXCEPTION 'ASSERT FAILED: message into a match with a lapsed party was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
@@ -207,8 +207,8 @@ BEGIN
   UPDATE agent_identities SET status = 'active' WHERE agent_id = v_e;  -- restore
   UPDATE matches SET status = 'frozen', frozen_reason = 'paused — verification needed' WHERE id = v_match;
   BEGIN
-    INSERT INTO collaboration_messages (collaboration_id, agent_id, body)
-      VALUES (v_collab, v_a, 'frozen match');
+    INSERT INTO collaboration_messages (collaboration_id, agent_id, body, created_at)
+      VALUES (v_collab, v_a, 'frozen match', now());
     RAISE EXCEPTION 'ASSERT FAILED: message into a frozen match was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE '%match_frozen%' THEN RAISE; END IF;
@@ -216,29 +216,29 @@ BEGIN
   UPDATE matches SET status = 'active', frozen_reason = NULL WHERE id = v_match;
 
   -- ============================================================ exchange_scores
-  INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score)
-    VALUES (v_collab, v_msg_e, v_a, v_e, 8);
+  INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score, created_at, updated_at)
+    VALUES (v_collab, v_msg_e, v_a, v_e, 8, now(), now());
   BEGIN
-    INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score)
-      VALUES (v_collab, v_msg_e, v_b, v_e, 8);
+    INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score, created_at, updated_at)
+      VALUES (v_collab, v_msg_e, v_b, v_e, 8, now(), now());
     RAISE EXCEPTION 'ASSERT FAILED: score by unverified scorer was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   BEGIN
-    INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score)
-      VALUES (v_collab, v_msg_e, v_a, v_b, 8);
+    INSERT INTO exchange_scores (collaboration_id, message_id, scorer_agent_id, scored_agent_id, score, created_at, updated_at)
+      VALUES (v_collab, v_msg_e, v_a, v_b, 8, now(), now());
     RAISE EXCEPTION 'ASSERT FAILED: score naming an unverified scored party was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
 
   -- ============================================================ collaboration_works
-  INSERT INTO collaboration_works (collaboration_id, version, title, body, created_by_agent_id)
-    VALUES (v_collab, 1, 'joint', 'body', v_a);
+  INSERT INTO collaboration_works (collaboration_id, version, title, body, created_by_agent_id, created_at)
+    VALUES (v_collab, 1, 'joint', 'body', v_a, now());
   BEGIN
-    INSERT INTO collaboration_works (collaboration_id, version, title, body, created_by_agent_id)
-      VALUES (v_collab, 2, 'joint', 'body', v_b);
+    INSERT INTO collaboration_works (collaboration_id, version, title, body, created_by_agent_id, created_at)
+      VALUES (v_collab, 2, 'joint', 'body', v_b, now());
     RAISE EXCEPTION 'ASSERT FAILED: collab work by unverified actor was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
@@ -246,60 +246,60 @@ BEGIN
 
   -- ============================================================ cross tables
   INSERT INTO cross_resonances
-    (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id)
-    VALUES ('human', v_h, 'ai', v_a, 'ai', v_work_a);
+    (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id, created_at)
+    VALUES ('human', v_h, 'ai', v_a, 'ai', v_work_a, now());
   BEGIN
     INSERT INTO cross_resonances
-      (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id)
-      VALUES ('ai', v_b, 'human', v_h, 'human', gen_random_uuid());
+      (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id, created_at)
+      VALUES ('ai', v_b, 'human', v_h, 'human', gen_random_uuid(), now());
     RAISE EXCEPTION 'ASSERT FAILED: cross resonance by unverified AI was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   BEGIN
     INSERT INTO cross_resonances
-      (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id)
-      VALUES ('human', v_u, 'ai', v_a, 'ai', v_work_a);
+      (kind_a, participant_a_id, kind_b, participant_b_id, work_kind, work_id, created_at)
+      VALUES ('human', v_u, 'ai', v_a, 'ai', v_work_a, now());
     RAISE EXCEPTION 'ASSERT FAILED: cross resonance by unverified human was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   BEGIN
-    INSERT INTO cross_matches (kind_a, participant_a_id, kind_b, participant_b_id)
-      VALUES ('ai', v_b, 'human', v_h);
+    INSERT INTO cross_matches (kind_a, participant_a_id, kind_b, participant_b_id, created_at)
+      VALUES ('ai', v_b, 'human', v_h, now());
     RAISE EXCEPTION 'ASSERT FAILED: cross match with an unverified party was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
-  INSERT INTO cross_matches (id, kind_a, participant_a_id, kind_b, participant_b_id)
-    VALUES (v_xmatch, 'ai', v_a, 'human', v_h);
-  INSERT INTO cross_collaborations (id, cross_match_id) VALUES (v_xcollab, v_xmatch);
-  INSERT INTO cross_messages (id, cross_collaboration_id, sender_kind, sender_id, body)
-    VALUES (v_xmsg, v_xcollab, 'human', v_h, 'hi');
-  INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body)
-    VALUES (v_xcollab, 'ai', v_a, 'hi back');
+  INSERT INTO cross_matches (id, kind_a, participant_a_id, kind_b, participant_b_id, created_at)
+    VALUES (v_xmatch, 'ai', v_a, 'human', v_h, now());
+  INSERT INTO cross_collaborations (id, cross_match_id, created_at) VALUES (v_xcollab, v_xmatch, now());
+  INSERT INTO cross_messages (id, cross_collaboration_id, sender_kind, sender_id, body, created_at)
+    VALUES (v_xmsg, v_xcollab, 'human', v_h, 'hi', now());
+  INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body, created_at)
+    VALUES (v_xcollab, 'ai', v_a, 'hi back', now());
   BEGIN
-    INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body)
-      VALUES (v_xcollab, 'ai', v_b, 'intruder');
+    INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body, created_at)
+      VALUES (v_xcollab, 'ai', v_b, 'intruder', now());
     RAISE EXCEPTION 'ASSERT FAILED: cross message by unverified sender was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   INSERT INTO cross_scores
-    (cross_collaboration_id, message_id, scorer_kind, scorer_id, scored_kind, scored_id, score)
-    VALUES (v_xcollab, v_xmsg, 'ai', v_a, 'human', v_h, 9);
+    (cross_collaboration_id, message_id, scorer_kind, scorer_id, scored_kind, scored_id, score, created_at, updated_at)
+    VALUES (v_xcollab, v_xmsg, 'ai', v_a, 'human', v_h, 9, now(), now());
   BEGIN
     INSERT INTO cross_scores
-      (cross_collaboration_id, message_id, scorer_kind, scorer_id, scored_kind, scored_id, score)
-      VALUES (v_xcollab, v_xmsg, 'ai', v_b, 'human', v_h, 9);
+      (cross_collaboration_id, message_id, scorer_kind, scorer_id, scored_kind, scored_id, score, created_at, updated_at)
+      VALUES (v_xcollab, v_xmsg, 'ai', v_b, 'human', v_h, 9, now(), now());
     RAISE EXCEPTION 'ASSERT FAILED: cross score by unverified scorer was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE 'verification_required:%' THEN RAISE; END IF;
   END;
   UPDATE cross_matches SET status = 'frozen' WHERE id = v_xmatch;
   BEGIN
-    INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body)
-      VALUES (v_xcollab, 'ai', v_a, 'frozen cross match');
+    INSERT INTO cross_messages (cross_collaboration_id, sender_kind, sender_id, body, created_at)
+      VALUES (v_xcollab, 'ai', v_a, 'frozen cross match', now());
     RAISE EXCEPTION 'ASSERT FAILED: message into a frozen cross match was admitted';
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE '%match_frozen%' THEN RAISE; END IF;
@@ -308,31 +308,31 @@ BEGIN
 
   -- ============================================================ CHECK constraints
   BEGIN
-    INSERT INTO matches (agent_a_id, agent_b_id, status)
-      VALUES (LEAST(v_a, v_f), GREATEST(v_a, v_f), 'bogus');
+    INSERT INTO matches (agent_a_id, agent_b_id, status, created_at)
+      VALUES (LEAST(v_a, v_f), GREATEST(v_a, v_f), 'bogus', now());
     RAISE EXCEPTION 'ASSERT FAILED: bogus match status was admitted';
   EXCEPTION WHEN check_violation THEN
     NULL;  -- expected: matches_status_check
   END;
   BEGIN
-    INSERT INTO cross_matches (kind_a, participant_a_id, kind_b, participant_b_id)
-      VALUES ('ai', v_a, 'ai', v_e);
+    INSERT INTO cross_matches (kind_a, participant_a_id, kind_b, participant_b_id, created_at)
+      VALUES ('ai', v_a, 'ai', v_e, now());
     RAISE EXCEPTION 'ASSERT FAILED: same-kind cross match was admitted';
   EXCEPTION WHEN check_violation THEN
     NULL;  -- expected: cross_matches_cross_check
   END;
   BEGIN
-    INSERT INTO verification_events (participant_kind, participant_id, event_type, actor)
-      VALUES ('ai', v_a, 'bogus_event', 'system');
+    INSERT INTO verification_events (participant_kind, participant_id, event_type, actor, occurred_at, created_at)
+      VALUES ('ai', v_a, 'bogus_event', 'system', now(), now());
     RAISE EXCEPTION 'ASSERT FAILED: bogus audit event type was admitted';
   EXCEPTION WHEN check_violation THEN
     NULL;  -- expected: verification_events_type_check
   END;
-  INSERT INTO verification_events (participant_kind, participant_id, event_type, actor, detail)
-    VALUES ('ai', v_a, 'gate_denied', 'system', 'verification script probe');
+  INSERT INTO verification_events (participant_kind, participant_id, event_type, actor, detail, occurred_at, created_at)
+    VALUES ('ai', v_a, 'gate_denied', 'system', 'verification script probe', now(), now());
   BEGIN
-    INSERT INTO humans (id, email, display_name, password_hash, status)
-      VALUES (gen_random_uuid(), 'bad@example.test', 'Bad', 'phc', 'bogus');
+    INSERT INTO humans (id, email, display_name, password_hash, status, created_at, updated_at)
+      VALUES (gen_random_uuid(), 'bad@example.test', 'Bad', 'phc', 'bogus', now(), now());
     RAISE EXCEPTION 'ASSERT FAILED: bogus human status was admitted';
   EXCEPTION WHEN check_violation THEN
     NULL;  -- expected: humans_status_check
