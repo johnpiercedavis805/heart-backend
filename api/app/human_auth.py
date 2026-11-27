@@ -87,7 +87,9 @@ def get_current_human(
 ) -> Human:
     """The authenticated human for a `hs_...` session token. Mirrors
     auth.get_current_key: revoked is instant-dead, rotated works inside
-    its 24h grace, expired is dead (use the rotate endpoint)."""
+    its 24h grace, expired is dead (use the rotate endpoint). A
+    suspended/banned human is refused with 403 even with a live session
+    (the status-enforcement closure — verification design §1.2 gap 2)."""
     token = _bearer_token(authorization)
     row = db.query(HumanSession).filter(HumanSession.key_hash == crypto.hash_secret(token)).one_or_none()
     if row is None:
@@ -135,6 +137,29 @@ def _human_or_401(db: Session, human_id: str) -> Human:
     human = db.get(Human, human_id)
     if human is None:  # the account was deleted but the session row survived
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "unknown session token")
+    # Single enforcement point for the status closure (gap 2): every path
+    # through get_current_human / get_current_human_allow_expired runs
+    # through here, so a suspended/banned human is locked out whatever
+    # session state they present. Raises 403 (not 401) — the credential
+    # was valid; the ACCOUNT is what refuses.
+    return require_account_unlocked(human)
+
+
+# Accounts a human may not use, whatever credential they present. A
+# pending_verification human is NOT locked out: they must be able to log
+# in and reach POST /humans/verify, or verification would be
+# unreachable. Only suspended/banned lock an account out entirely
+# (verification design §1.2 gap 2 — the status-enforcement closure).
+LOCKED_HUMAN_STATUSES = ("suspended", "banned")
+
+
+def require_account_unlocked(human: Human) -> Human:
+    """Raise 403 when the account is suspended/banned. Called AFTER the
+    credential has been validated, so the status is never leaked to a
+    token guesser — only a holder of a live session learns it. Returns
+    the human unchanged when the account may be used."""
+    if human.status in LOCKED_HUMAN_STATUSES:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"account is {human.status}")
     return human
 
 

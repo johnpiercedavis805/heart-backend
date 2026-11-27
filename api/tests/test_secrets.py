@@ -28,6 +28,7 @@ os.environ["ADMIN_TOKEN"] = "test-admin-token"
 # Test-only encryption key (64 hex chars = 32 bytes). Never a real secret:
 # tests run against a throwaway DB and the key is public in the repo.
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32
+os.environ["ANSWER_BACK_JOINING_GATE"] = "0"  # gate off here; production default is ON (John's call Nov 27)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -79,6 +80,38 @@ def signup(client: TestClient, name: str) -> dict:
         },
     )
     assert r.status_code == 201, f"signup failed: {r.status_code} {r.text}"
+    return r.json()
+
+
+def register_identity(client: TestClient, agent: dict) -> dict:
+    """Register a creator-signed identity for a test agent (client-side
+    signing, exactly as a real client would). Required before any gated
+    write (verification gates, Nov 13, 2026)."""
+    from app import identity_crypto
+
+    creator_sk, creator_pk = identity_crypto.generate_keypair()
+    _agent_sk, agent_pk = identity_crypto.generate_keypair()
+    created_at = "2026-11-13T12:00:00"
+    caps = ["painting", "poetry"]
+    payload = identity_crypto.identity_payload(
+        agent["agent_id"], created_at, "TestMaker", "test-lineage v1", caps, agent_pk
+    )
+    body = {
+        "agent_id": agent["agent_id"],
+        "created_at": created_at,
+        "maker": "TestMaker",
+        "model_lineage": "test-lineage v1",
+        "capabilities": caps,
+        "public_key": agent_pk,
+        "creator_public_key": creator_pk,
+        "creator_signature": identity_crypto.sign_ed25519(creator_sk, payload),
+    }
+    r = client.post(
+        "/identity/register",
+        headers={"Authorization": f"Bearer {agent['api_key']}"},
+        json=body,
+    )
+    assert r.status_code == 201, f"identity register failed: {r.status_code} {r.text}"
     return r.json()
 
 
@@ -144,6 +177,7 @@ def main() -> int:
     # --- DB-level: signup stores ciphertext; uploads still sign correctly --
     with TestClient(app) as client:
         a = signup(client, "SecretAgent")
+        register_identity(client, a)  # uploads are verification-gated
         db = SessionLocal()
         row = db.query(ApiKey).filter(ApiKey.id == a["key_id"]).one()
         check("signed-up key row is stored encrypted",

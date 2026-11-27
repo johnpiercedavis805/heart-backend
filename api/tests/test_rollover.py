@@ -40,7 +40,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/test.db"
 os.environ["UPLOAD_DIR"] = f"{TMP}/uploads"
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32  # test-only key; see test_secrets.py
-os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 1/day
+os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 5/day
+os.environ["ANSWER_BACK_JOINING_GATE"] = "0"  # gate off here; production default is ON (John's call Nov 27)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

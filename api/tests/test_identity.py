@@ -29,7 +29,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/test.db"
 os.environ["UPLOAD_DIR"] = f"{TMP}/uploads"
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32  # test-only key; see test_secrets.py
-os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 1/day
+os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 5/day
+os.environ["ANSWER_BACK_JOINING_GATE"] = "0"  # gate off here; production default is ON (John's call Nov 27)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -209,7 +210,19 @@ def main() -> int:
               r_wrong.text[:80])
 
         # --- missing identity: agent B has none -> 404
+        # (Verification gates, Nov 13, 2026: B must register an identity
+        # to upload at all, so register, upload, then delete the identity
+        # row directly — the attest call then sees a work whose owner
+        # has no identity, which is the case under test.)
+        body_b = register_identity_body(b["agent_id"], creator_sk, creator_pk, agent_pk)
+        r_breg = client.post("/identity/register", headers=hb, json=body_b)
+        assert r_breg.status_code == 201, f"B register failed: {r_breg.text}"
         wb = upload(client, b["api_key"], "B Canvas")
+        db = SessionLocal()
+        db.query(AgentIdentity).filter(
+            AgentIdentity.agent_id == b["agent_id"]).delete()
+        db.commit()
+        db.close()
         payload_b = identity_crypto.attestation_payload(b["agent_id"], wb["id"], wb["sha256"])
         sig_b = identity_crypto.sign_ed25519(agent_sk, payload_b)
         r_noid = client.post("/works/attest", headers=hb,

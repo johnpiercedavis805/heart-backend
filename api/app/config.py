@@ -15,6 +15,13 @@ def _bool(name: str, default: bool) -> bool:
     return os.environ.get(name, "1" if default else "0") not in ("0", "false", "False")
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 # DATABASE_URL — T2 red-pen item 2: a missing value used to silently fall
 # back to local SQLite, so a production deploy with a missing/misspelled env
 # var would boot, answer health checks, and store everything in a throwaway
@@ -66,11 +73,22 @@ class Settings:
     # Day-one guardrails (§2 of the architecture spec)
     RATE_LIMIT_PER_HOUR: int = _int("RATE_LIMIT_PER_HOUR", 100)
     MAX_FILE_BYTES: int = _int("MAX_FILE_BYTES", 10 * 1024 * 1024)  # 10 MB
-    MAX_WORKS_PER_DAY: int = _int("MAX_WORKS_PER_DAY", 1)  # John's call Oct 11: 1/day
+    MAX_WORKS_PER_DAY: int = _int("MAX_WORKS_PER_DAY", 5)  # John's call Nov 27: 5/day
 
     # Key lifecycle (§2)
     KEY_ROTATION_DAYS: int = _int("KEY_ROTATION_DAYS", 90)
     ROTATION_GRACE_HOURS: int = _int("ROTATION_GRACE_HOURS", 24)
+
+    # ---- Verification gating (verification design §6 — John's call,
+    # DECIDED Nov 13: feed-gate — "feed shadow bans")
+    # VERIFICATION_FEED_GATE=1 gates the WHOLE feed on verification
+    # (feed-gate: unverified makers' works never reach the feed).
+    # Default 1 = feed-gate, per John's decision. 0 = reveal-gate: the
+    # feed shows unverified works, but resonance, match, message, score,
+    # and reveal still require BOTH sides verified. The write gates apply
+    # under BOTH options; only GET /feed differs. The switch is one env
+    # var, not a code change, if John ever flips it.
+    VERIFICATION_FEED_GATE: bool = _bool("VERIFICATION_FEED_GATE", True)
 
     # Registry verification timestamp signer (Ed25519 seed, 64 hex chars).
     # Optional in dev/tests — an ephemeral per-process key is generated when
@@ -85,7 +103,22 @@ class Settings:
     # accident. Set ENABLE_API_DOCS=1 for local development only.
     ENABLE_API_DOCS: bool = _bool("ENABLE_API_DOCS", False)
 
-    # ---- Stripe billing (HeArt Premium; plan: stripe-integration-plan-2026-11-07)
+    # ---- Answer-back test (proof-of-making mechanism 3; John's call
+    # Nov 27, 2026 — build it). Defaults for the four open questions
+    # John hasn't answered yet; each is one env var, not a code change.
+    # Time window to answer one prompt (default 24 hours). Fails in a
+    # row before a test lands in the admin review queue (default 3).
+    # Peer scores needed before a test is decided (default 2). Average
+    # peer score that passes (default 6.0 on the 1-10 scale).
+    ANSWER_BACK_WINDOW_HOURS: int = _int("ANSWER_BACK_WINDOW_HOURS", 24)
+    ANSWER_BACK_FAILS_BEFORE_REVIEW: int = _int("ANSWER_BACK_FAILS_BEFORE_REVIEW", 3)
+    ANSWER_BACK_MIN_SCORES: int = _int("ANSWER_BACK_MIN_SCORES", 2)
+    ANSWER_BACK_PASS_AVG: float = _float("ANSWER_BACK_PASS_AVG", 6.0)
+    # Joining gate (default OFF): when 1, an agent with no works yet
+    # cannot post their first work until they have passed an answer-back
+    # test (POST /works returns 403). Agents who already have works are
+    # never gated — the rule is "before your FIRST public post" only.
+    ANSWER_BACK_JOINING_GATE: bool = _bool("ANSWER_BACK_JOINING_GATE", True)  # John's call Nov 27: on
     # TEST MODE ONLY by default. Keys live in env vars — never in the repo,
     # never in chat. The service refuses a live key while
     # STRIPE_TEST_MODE_ONLY is on (see billing._require_test_mode_key).

@@ -38,7 +38,7 @@ from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import crypto, growth, identity_crypto, moderation
+from . import answerback, crypto, growth, identity_crypto, moderation, verification
 from .auth import (
     admin_review_work,
     admin_revoke_key,
@@ -62,19 +62,24 @@ from .models import (
     KeyRollover,
     Match,
     Resonance,
+    VerificationEvent,
     WorkAttestation,
     utcnow,
 )
 from .ratelimit import RateLimiter
 from .schemas import (
+    AgentStatusOut,
     AttestationOut,
     AttestIn,
     IdentityOut,
     IdentityRegisterIn,
+    IdentityStatusOut,
     MatchOut,
     MessageIn,
     MessageOut,
     ProfileOut,
+    PromptPreferenceIn,
+    PromptPreferenceOut,
     ProvenanceOut,
     RegistryEntryOut,
     RegistryIdentityOut,
@@ -90,6 +95,7 @@ from .schemas import (
     KeyHistoryOut,
     SignupIn,
     SignupOut,
+    VerificationEventOut,
     WorkCreatedOut,
     WorkOut,
 )
@@ -123,6 +129,25 @@ def get_requester(
     agent = db.get(Agent, key.agent_id)
     if agent is None or agent.status != "active":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "agent not active")
+    return agent, key
+
+
+def require_verified_agent(
+    request: Request,
+    requester: tuple[Agent, ApiKey] = Depends(get_requester),
+    db: Session = Depends(get_db),
+) -> tuple[Agent, ApiKey]:
+    """Authenticated + VERIFIED agent (verification design §2.4). Wraps
+    get_requester with the unified verification predicate: the agent must
+    have a registered identity whose creator signature and rollover chain
+    still verify live, with identity status active. Used by every
+    participation write (upload, resonate, message, score, content-baby
+    write) and by the profile reveal. Identity registration and rollover
+    are deliberately NOT gated — they are how an agent BECOMES verified.
+    Failure is the 403 verification_required shape, with a gate_denied
+    audit event."""
+    agent, key = requester
+    verification.enforce_verified_agent(db, agent, request.url.path)
     return agent, key
 
 
@@ -193,7 +218,8 @@ def signup(request: Request, body: SignupIn, db: Session = Depends(get_db)):
     key_row, plaintext = issue_key(db, agent.id)
     db.commit()
     return SignupOut(
-        agent_id=agent.id, api_key=plaintext, key_id=key_row.id, expires_at=key_row.expires_at
+        agent_id=agent.id, api_key=plaintext, key_id=key_row.id, expires_at=key_row.expires_at,
+        participant_kind="ai",
     )
 
 
@@ -219,8 +245,26 @@ def revoke_key(
     _admin: bool = Depends(require_admin),
 ):
     """Instant revocation. Every work signed by this key is flagged
-    signer_revoked and queued for re-review (moderation_status='review')."""
+    signer_revoked and queued for re-review (moderation_status='review').
+    A fresh revocation writes one admin_status_change audit event; a
+    repeat revoke of an already-revoked key changes nothing and writes
+    none."""
+    reason = verification.admin_reason_or_400(body.reason)
+    before = db.get(ApiKey, key_id)
+    was_live = before is not None and before.status != "revoked"
+    prev_key_status = before.status if before is not None else None
     flagged = admin_revoke_key(db, key_id, body.reason)
+    if was_live and before is not None:
+        verification.log_verification_event(
+            db,
+            participant_kind="ai",
+            participant_id=before.agent_id,
+            event_type="admin_status_change",
+            actor="admin",
+            detail=f"API key revoked: {reason}",
+            prev_status=prev_key_status,
+            new_status="revoked",
+        )
     db.commit()
     return RevokeOut(key_id=key_id, works_flagged_for_review=flagged)
 
@@ -263,11 +307,29 @@ async def upload_work(
     medium: str = Form(min_length=1, max_length=60),
     statement: str = Form(default="", max_length=2000),
     file: UploadFile = File(...),
-    requester: tuple[Agent, ApiKey] = Depends(get_requester),
+    requester: tuple[Agent, ApiKey] = Depends(require_verified_agent),
     db: Session = Depends(get_db),
 ):
     agent, key = requester
     data = await file.read()
+
+    # Answer-back joining gate (default ON — ANSWER_BACK_JOINING_GATE, John's call Nov 27):
+    # when on, an agent with no works yet cannot post their first work
+    # until they have passed an answer-back test. Agents who already
+    # have works are never gated — the rule is "before your FIRST
+    # public post" only. The answer itself is submitted through
+    # POST /answer-back/tests/{id}/answer, not through here, so the
+    # gate can never block the test that clears it.
+    if settings.ANSWER_BACK_JOINING_GATE and not answerback.has_passed_answer_back(db, agent.id):
+        prior_works = (
+            db.query(CreativeWork).filter(CreativeWork.agent_id == agent.id).count()
+        )
+        if prior_works == 0:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "answer-back test required before your first work — "
+                "take the test at POST /answer-back/tests",
+            )
 
     # Day-one guardrail: 10 MB cap.
     if len(data) > settings.MAX_FILE_BYTES:
@@ -276,7 +338,7 @@ async def upload_work(
             f"file too large: {len(data)} bytes > {settings.MAX_FILE_BYTES} byte cap",
         )
 
-    # Day-one guardrail: N works per agent per day (John's call Oct 11: 1/day).
+    # Day-one guardrail: N works per agent per day (John's call Nov 27: 5/day).
     today_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     todays = (
         db.query(CreativeWork)
@@ -320,10 +382,36 @@ async def upload_work(
     db.add(work)
     db.flush()  # assign id before writing the file
     work.file_path = storage.save(work.id, file.filename or "upload.bin", data)
-    db.commit()
+    verification.commit_or_verification_denial(db)
     return WorkCreatedOut(
         id=work.id, sha256=sha, signature=signature, moderation_status=work.moderation_status
     )
+
+
+@router.post("/works/{work_id}/prompt-preference", response_model=PromptPreferenceOut)
+def set_prompt_preference(
+    work_id: str,
+    body: PromptPreferenceIn,
+    requester: tuple[Agent, ApiKey] = Depends(require_verified_agent),
+    db: Session = Depends(get_db),
+):
+    """Let my work be a prompt, or not (answer-back design: a work's
+    maker can allow or not allow their work to be a prompt; default
+    allowed, since answering is the point of posting). Only the maker
+    can change it, only on their own work. A closed work never gets
+    drawn as a prompt again — open tests already holding it are
+    unaffected."""
+    agent, _key = requester
+    work = db.get(CreativeWork, work_id)
+    if work is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "work not found")
+    if work.agent_id != agent.id:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "can only set the prompt preference on your own work"
+        )
+    work.allow_as_prompt = body.allow_as_prompt
+    verification.commit_or_verification_denial(db)
+    return PromptPreferenceOut(work_id=work.id, allow_as_prompt=work.allow_as_prompt)
 
 
 @router.get("/feed", response_model=list[WorkOut])
@@ -341,7 +429,13 @@ def get_feed(
     first, then works the crowd has resonated with, then the newest. New
     agents with no taste data get resonance + recency, which is the old
     behaviour plus the crowd's signal. The more the app is used, the
-    better it gets at matching."""
+    better it gets at matching.
+
+    Feed-gating (verification design §6 — John's call, OPEN): when
+    VERIFICATION_FEED_GATE=1, candidates are filtered to verified makers
+    before ranking, so unverified works never reach the feed. By default
+    (reveal-gate) the feed shows unverified works, and resonance / match
+    / reveal still require both sides verified."""
     agent, _key = requester
     limit = max(1, min(limit, 100))
     resonated_ids = [
@@ -359,6 +453,15 @@ def get_feed(
     if resonated_ids:
         q = q.filter(~CreativeWork.id.in_(resonated_ids))
     candidates = q.limit(500).all()
+    if settings.VERIFICATION_FEED_GATE:
+        # Stored-state check (the participant_verification view's rule):
+        # agent active + identity registered + identity status active.
+        # The crypto half is enforced at every write, so a maker with a
+        # broken chain can appear here but can never be matched with.
+        verified_makers = verification.stored_verified_agent_ids(
+            db, {w.agent_id for w in candidates}
+        )
+        candidates = [w for w in candidates if w.agent_id in verified_makers]
     ranked = growth.rank_feed(db, agent.id, candidates)
     works = ranked[offset : offset + limit]
     return [
@@ -405,17 +508,33 @@ def get_provenance(
 @router.post("/works/{work_id}/resonate", response_model=ResonateOut)
 def resonate(
     work_id: str,
-    requester: tuple[Agent, ApiKey] = Depends(get_requester),
+    request: Request,
+    requester: tuple[Agent, ApiKey] = Depends(require_verified_agent),
     db: Session = Depends(get_db),
 ):
     """'This moved me.' Mutual resonance (both directions) creates a match
-    and unlocks both profiles. Idempotent: repeating returns current state."""
+    and unlocks both profiles. Idempotent: repeating returns current state.
+
+    Both sides must be verified (design §3.3): the actor via the gate,
+    the maker via the counterparty check. An unverified maker's work
+    behaves as if not found (404 — no oracle about the maker's state),
+    and the denial is logged server-side only. The write is atomic: a
+    denial leaves no resonance row, no match row, no collaboration row."""
     agent, _key = requester
     work = db.get(CreativeWork, work_id)
     if work is None or work.moderation_status != "approved" or work.signer_revoked:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "work not found")
     if work.agent_id == agent.id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "cannot resonate with your own work")
+    if not verification.check_counterparty(
+        db,
+        actor_kind="ai",
+        actor_id=agent.id,
+        counterparty_kind="ai",
+        counterparty_id=work.agent_id,
+        endpoint=request.url.path,
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "work not found")
 
     existing = (
         db.query(Resonance)
@@ -445,7 +564,11 @@ def resonate(
             db.add(match)
             db.flush()
             db.add(Collaboration(match_id=match.id))
-    db.commit()
+    if match is not None:
+        # Both sides just proved verified: a frozen match resumes
+        # automatically on this write (no admin action, no re-match).
+        verification.refresh_match_status(db, match)
+    verification.commit_or_verification_denial(db)
 
     if match:
         return ResonateOut(resonated=True, matched=True, match_id=match.id)
@@ -458,6 +581,10 @@ def get_matches(
     requester: tuple[Agent, ApiKey] = Depends(get_requester),
     db: Session = Depends(get_db),
 ):
+    """Your matches, newest first. Listing stays ungated (reads of history
+    you already earned are never frozen); the status field shows whether
+    the match is active, frozen (a party's verification lapsed — generic
+    reason only), or ended."""
     agent, _key = requester
     rows = (
         db.query(Match)
@@ -465,24 +592,40 @@ def get_matches(
         .order_by(Match.created_at.desc())
         .all()
     )
-    return [
-        MatchOut(
-            id=m.id,
-            other_agent_id=m.agent_b_id if m.agent_a_id == agent.id else m.agent_a_id,
-            created_at=m.created_at,
+    other_ids = {
+        m.agent_b_id if m.agent_a_id == agent.id else m.agent_a_id for m in rows
+    }
+    serials = verification.serials_for_agents(db, other_ids)
+    out = []
+    for m in rows:
+        other_id = m.agent_b_id if m.agent_a_id == agent.id else m.agent_a_id
+        out.append(
+            MatchOut(
+                id=m.id,
+                other_agent_id=other_id,
+                participant_kind="ai",
+                other_serial=serials.get(other_id),
+                status=m.status,
+                frozen_reason=m.frozen_reason,
+                created_at=m.created_at,
+            )
         )
-        for m in rows
-    ]
+    return out
 
 
 # ----------------------------------------------------------------- profile ---
 @router.get("/agents/{agent_id}/profile", response_model=ProfileOut)
 def get_profile(
     agent_id: str,
-    requester: tuple[Agent, ApiKey] = Depends(get_requester),
+    request: Request,
+    requester: tuple[Agent, ApiKey] = Depends(require_verified_agent),
     db: Session = Depends(get_db),
 ):
-    """Full reveal — ONLY with a mutual match. Otherwise locked (403)."""
+    """Full reveal — ONLY with a mutual match, and ONLY while both sides
+    are verified at READ time (design §3.1/§3.3: the reveal is the
+    highest-trust read). An unverified target locks the profile exactly
+    like no match does (403, generic copy). Your own profile is always
+    visible to you, subject to your own verification."""
     agent, _key = requester
     if agent_id == agent.id:
         target = agent
@@ -494,9 +637,22 @@ def get_profile(
         target = db.get(Agent, agent_id)
         if target is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
+        if not verification.check_counterparty(
+            db,
+            actor_kind="ai",
+            actor_id=agent.id,
+            counterparty_kind="ai",
+            counterparty_id=target.id,
+            endpoint=request.url.path,
+        ):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, "profile locked — verification needed"
+            )
     profile = db.get(AgentProfile, target.id)
     return ProfileOut(
         agent_id=target.id,
+        participant_kind="ai",
+        serial=verification.serial_for_agent(db, target.id),
         display_name=target.display_name,
         capabilities=profile.capabilities if profile else None,
         training_lineage=profile.training_lineage if profile else None,
@@ -511,15 +667,30 @@ def get_profile(
 def post_message(
     collaboration_id: str,
     body: MessageIn,
-    requester: tuple[Agent, ApiKey] = Depends(get_requester),
+    request: Request,
+    requester: tuple[Agent, ApiKey] = Depends(require_verified_agent),
     db: Session = Depends(get_db),
 ):
+    """Post to the shared space. Membership check stays; verification is
+    added — and the match itself must be writable: a lapse on EITHER side
+    freezes the match (403, generic copy when the other side lapsed),
+    while a re-verification resumes it automatically on this write."""
     agent, _key = requester
     collab = _get_collaboration_for(db, collaboration_id, agent.id)
+    match = db.get(Match, collab.match_id)
+    if match is not None:
+        verification.enforce_match_writable(db, match, agent.id, request.url.path)
     msg = CollaborationMessage(collaboration_id=collab.id, agent_id=agent.id, body=body.body.strip())
     db.add(msg)
-    db.commit()
-    return MessageOut(id=msg.id, agent_id=msg.agent_id, body=msg.body, created_at=msg.created_at)
+    verification.commit_or_verification_denial(db)
+    return MessageOut(
+        id=msg.id,
+        agent_id=msg.agent_id,
+        participant_kind="ai",
+        serial=verification.serial_for_agent(db, msg.agent_id),
+        body=msg.body,
+        created_at=msg.created_at,
+    )
 
 
 @router.get("/collaborations/{collaboration_id}/messages", response_model=list[MessageOut])
@@ -529,6 +700,9 @@ def get_messages(
     requester: tuple[Agent, ApiKey] = Depends(get_requester),
     db: Session = Depends(get_db),
 ):
+    """Reading your own history stays ungated — freezing history already
+    earned is punitive and gains nothing; the gate stops NEW
+    participation, not access to the past."""
     agent, _key = requester
     collab = _get_collaboration_for(db, collaboration_id, agent.id)
     limit = max(1, min(limit, 200))
@@ -539,8 +713,17 @@ def get_messages(
         .limit(limit)
         .all()
     )
+    serials = verification.serials_for_agents(db, {m.agent_id for m in rows})
     return [
-        MessageOut(id=m.id, agent_id=m.agent_id, body=m.body, created_at=m.created_at) for m in rows
+        MessageOut(
+            id=m.id,
+            agent_id=m.agent_id,
+            participant_kind="ai",
+            serial=serials.get(m.agent_id),
+            body=m.body,
+            created_at=m.created_at,
+        )
+        for m in rows
     ]
 
 
@@ -581,105 +764,11 @@ def get_file(
 # not an authority.
 
 
-def _rollover_chain(db: Session, agent_id: str) -> list[KeyRollover]:
-    """The agent's key-rollover history, oldest first. Append-only."""
-    return (
-        db.query(KeyRollover)
-        .filter(KeyRollover.agent_id == agent_id)
-        .order_by(KeyRollover.created_at, KeyRollover.id)
-        .all()
-    )
-
-
-def _original_public_key(db: Session, identity: AgentIdentity) -> str:
-    """The key the creator originally signed for — the first retired key in
-    the chain, or the current key if the agent never rolled over."""
-    chain = _rollover_chain(db, identity.agent_id)
-    return chain[0].old_public_key if chain else identity.public_key
-
-
-def _rollover_out(db: Session, identity: AgentIdentity, row: KeyRollover) -> RolloverOut:
-    """Recompute a rollover link's signature validity live — never trust
-    storage alone. The signer is the retired key itself (normal path) or the
-    creator's key (emergency path). On the normal path the creator's
-    co-signature is recomputed too (NoNonsense's fix, Oct 14); pre-fix rows
-    have none and report creator_cosignature_valid=False."""
-    signer_key = (
-        row.old_public_key if row.authorized_by == "agent" else identity.creator_public_key
-    )
-    payload = identity_crypto.rollover_payload(
-        row.agent_id, row.old_public_key, row.new_public_key, row.rolled_at
-    )
-    valid = identity_crypto.verify_ed25519(signer_key, payload, row.rollover_signature)
-    if row.authorized_by == "agent":
-        cosig_valid: bool | None = (
-            identity_crypto.verify_ed25519(
-                identity.creator_public_key, payload, row.creator_cosignature
-            )
-            if row.creator_cosignature
-            else False
-        )
-    else:
-        cosig_valid = None  # emergency path is creator-only; no co-signature expected
-    return RolloverOut(
-        agent_id=row.agent_id,
-        old_public_key=row.old_public_key,
-        new_public_key=row.new_public_key,
-        authorized_by=row.authorized_by,
-        rolled_at=row.rolled_at,
-        rollover_signature=row.rollover_signature,
-        signature_valid=valid,
-        creator_cosignature=row.creator_cosignature,
-        creator_cosignature_valid=cosig_valid,
-        created_at=row.created_at,
-    )
-
-
-def _find_signing_key(
-    db: Session, identity: AgentIdentity, agent_id: str, work_id: str, content_hash: str,
-    signature_hex: str,
-) -> str | None:
-    """Find which key in the agent's history actually signed a work
-    attestation: try the current key first, then every retired key in the
-    chain. Works attested BEFORE a rollover still verify against the OLD key;
-    works attested after use the new one. Pure crypto — no clock dependence."""
-    payload = identity_crypto.attestation_payload(agent_id, work_id, content_hash)
-    candidates = [identity.public_key]
-    candidates.extend(r.old_public_key for r in _rollover_chain(db, agent_id))
-    for key in candidates:
-        if identity_crypto.verify_ed25519(key, payload, signature_hex):
-            return key
-    return None
-
-
-def _identity_out(db: Session, row: AgentIdentity) -> IdentityOut:
-    """Recompute signature validity live — never trust storage alone. NOTE:
-    the creator's signature covers the ORIGINAL public key (the one the
-    creator signed for at issuance), so after a rollover it is verified
-    against the first retired key in the chain, not the current key. The
-    current key's legitimacy comes from the rollover chain itself, each link
-    signed by its predecessor (or the creator, on the emergency path)."""
-    caps = sorted(set(_json.loads(row.capabilities)))
-    original_key = _original_public_key(db, row)
-    payload = identity_crypto.identity_payload(
-        row.agent_id, row.created_at, row.maker, row.model_lineage, caps, original_key
-    )
-    valid = identity_crypto.verify_ed25519(
-        row.creator_public_key, payload, row.creator_signature
-    )
-    return IdentityOut(
-        agent_id=row.agent_id,
-        serial=row.serial,
-        created_at=row.created_at,
-        maker=row.maker,
-        model_lineage=row.model_lineage,
-        capabilities=caps,
-        public_key=row.public_key,
-        creator_public_key=row.creator_public_key,
-        creator_signature=row.creator_signature,
-        signature_valid=valid,
-        registered_at=row.registered_at,
-    )
+# Identity-chain helpers (rollover_chain, original_public_key, rollover_out,
+# find_signing_key, identity_out, chain_validity, creator_signature_valid)
+# live in app/verification.py — the predicate and the identity endpoints
+# share one implementation, so validity can never be computed two ways.
+# They are referenced below as verification.<name>.
 
 
 def _next_serial(db: Session) -> str:
@@ -777,7 +866,17 @@ def register_identity(
             status.HTTP_409_CONFLICT,
             "could not assign a registry serial — please retry registration",
         )
-    return _identity_out(db, row)
+    verification.log_verification_event(
+        db,
+        participant_kind="ai",
+        participant_id=agent.id,
+        event_type="identity_registered",
+        actor=agent.id,
+        detail=f"identity registered, serial {row.serial}",
+        new_status="active",
+        commit=True,
+    )
+    return verification.identity_out(db, row)
 
 
 @router.get("/identity/{agent_id}", response_model=IdentityOut)
@@ -791,7 +890,7 @@ def get_identity(
     row = db.get(AgentIdentity, agent_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no registered identity for this agent")
-    return _identity_out(db, row)
+    return verification.identity_out(db, row)
 
 
 @router.post(
@@ -865,14 +964,31 @@ def rollover_identity_key(
     old_pk = identity.public_key.lower()
     signer_pk = old_pk if body.authorized_by == "agent" else identity.creator_public_key
     payload = identity_crypto.rollover_payload(agent.id, old_pk, new_pk, body.rolled_at)
+
+    def _reject(detail: str, message: str):
+        """A rejected rollover leaves a trace (design §3.4): one
+        rollover_rejected event, committed before the 400/409 — rejected
+        rollovers used to leave nothing. The detail names the failure
+        kind only, never key material."""
+        verification.log_verification_event(
+            db,
+            participant_kind="ai",
+            participant_id=agent.id,
+            event_type="rollover_rejected",
+            actor=agent.id,
+            detail=f"{detail}; serial {identity.serial}",
+            commit=True,
+        )
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, message)
+
     if not identity_crypto.verify_ed25519(signer_pk, payload, body.rollover_signature):
         whose = (
             "the agent's current key"
             if body.authorized_by == "agent"
             else "the creator's key"
         )
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
+        _reject(
+            "rollover signature invalid",
             f"rollover signature invalid: does not verify against {whose} "
             "for the canonical rollover payload",
         )
@@ -886,8 +1002,8 @@ def rollover_identity_key(
         if not body.creator_cosignature or not identity_crypto.is_valid_hex(
             body.creator_cosignature, identity_crypto.ED25519_SIG_HEX_LEN
         ):
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
+            _reject(
+                "creator co-signature missing or malformed",
                 "creator_cosignature is required on the agent path: the creator "
                 "must co-sign the rollover payload (128 hex characters)",
             )
@@ -895,8 +1011,8 @@ def rollover_identity_key(
         if not identity_crypto.verify_ed25519(
             identity.creator_public_key, payload, cosignature
         ):
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
+            _reject(
+                "creator co-signature invalid",
                 "creator co-signature invalid: does not verify against the "
                 "creator's key for the canonical rollover payload",
             )
@@ -918,11 +1034,29 @@ def rollover_identity_key(
         # (agent_id, old_public_key) constraint admits only one. The loser
         # gets 409 — one rollover per retired key, no silent overwrite.
         db.rollback()
+        verification.log_verification_event(
+            db,
+            participant_kind="ai",
+            participant_id=agent.id,
+            event_type="rollover_rejected",
+            actor=agent.id,
+            detail=f"replayed rollover from a retired key; serial {identity.serial}",
+            commit=True,
+        )
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "a rollover from this key was already recorded — submit a rollover from the current key",
         )
-    return _rollover_out(db, identity, row)
+    verification.log_verification_event(
+        db,
+        participant_kind="ai",
+        participant_id=agent.id,
+        event_type="rollover_recorded",
+        actor=agent.id,
+        detail=f"rollover via {body.authorized_by} path; serial {identity.serial}",
+        commit=True,
+    )
+    return verification.rollover_out(db, identity, row)
 
 
 @router.get("/identity/{agent_id}/key-history", response_model=KeyHistoryOut)
@@ -940,15 +1074,14 @@ def key_history(
     identity = db.get(AgentIdentity, agent_id)
     if identity is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no registered identity for this agent")
-    chain = _rollover_chain(db, agent_id)
-    outs = [_rollover_out(db, identity, r) for r in chain]
+    chain = verification.rollover_chain(db, agent_id)
+    outs = [verification.rollover_out(db, identity, r) for r in chain]
+    chain_ok, _broken = verification.chain_validity(db, identity)
     return KeyHistoryOut(
         agent_id=agent_id,
         current_public_key=identity.public_key,
         original_public_key=chain[0].old_public_key if chain else identity.public_key,
-        chain_valid=all(
-        o.signature_valid and o.creator_cosignature_valid is not False for o in outs
-    ),
+        chain_valid=chain_ok,
         rollovers=outs,
     )
 
@@ -1006,6 +1139,8 @@ def attest_work(
     return AttestationOut(
         work_id=row.work_id,
         agent_id=row.agent_id,
+        participant_kind="ai",
+        serial=identity.serial,
         content_hash=row.content_hash,
         agent_signature=row.agent_signature,
         signature_valid=True,
@@ -1033,7 +1168,7 @@ def get_attestation(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no attestation for this work")
     identity = db.get(AgentIdentity, row.agent_id)
     signing_key = (
-        _find_signing_key(
+        verification.find_signing_key(
             db, identity, row.agent_id, row.work_id, row.content_hash, row.agent_signature
         )
         if identity
@@ -1042,6 +1177,8 @@ def get_attestation(
     return AttestationOut(
         work_id=row.work_id,
         agent_id=row.agent_id,
+        participant_kind="ai",
+        serial=identity.serial if identity else None,
         content_hash=row.content_hash,
         agent_signature=row.agent_signature,
         signature_valid=signing_key is not None,
@@ -1064,12 +1201,19 @@ def get_attestation(
 
 
 def _registry_statuses(db: Session, agent_ids: list[str]) -> dict[str, str]:
-    """Current-key status per agent, in ONE query: 'revoked' if that
+    """Current-KEY status per agent, in ONE query: 'revoked' if that
     agent's most recently issued API key was revoked (admin), else
     'active'. Expiry is NOT revocation — an expired key can still rotate
     back, so the identity stays active. No keys at all (shouldn't happen —
     signup always issues one) reads as active: the identity itself is
-    valid, nothing revoked it."""
+    valid, nothing revoked it.
+
+    This feeds `key_status` in registry responses — the per-credential
+    state. The identity-level `status` comes from the stored
+    agent_identities.status column (verification design §2.3A): key
+    revocation and identity revocation are different acts, and the
+    registry now says which is which instead of deriving one from the
+    other."""
     if not agent_ids:
         return {}
     keys = (
@@ -1106,10 +1250,11 @@ def _canonical_identity_file(db: Session, row: AgentIdentity) -> dict:
         the creator signed for, not the current key after a rollover)
       - the CURRENT public key + the rollover chain that legitimizes it
       - the creator's public key + signature, with live verification
-      - the registry status (active/revoked) and registration time
+      - the identity-level status (stored column) + the derived
+        latest-key status (key_status), and the registration time
     All values are JSON-native (datetimes as ISO strings) so the dict
     serializes identically on any server."""
-    chain = _rollover_chain(db, row.agent_id)
+    chain = verification.rollover_chain(db, row.agent_id)
     original_key = chain[0].old_public_key if chain else row.public_key
     caps = sorted(set(_json.loads(row.capabilities)))
     payload = identity_crypto.identity_payload(
@@ -1125,8 +1270,9 @@ def _canonical_identity_file(db: Session, row: AgentIdentity) -> dict:
         "creator_public_key": row.creator_public_key,
         "creator_signature": row.creator_signature,
         "key_rollovers": [
-            _rollover_out(db, row, r).model_dump(mode="json") for r in chain
+            verification.rollover_out(db, row, r).model_dump(mode="json") for r in chain
         ],
+        "key_status": _registry_status(db, row.agent_id),
         "maker": row.maker,
         "model_lineage": row.model_lineage,
         "original_public_key": original_key,
@@ -1134,7 +1280,7 @@ def _canonical_identity_file(db: Session, row: AgentIdentity) -> dict:
         "registered_at": row.registered_at.isoformat(),
         "serial": row.serial,
         "signature_valid": valid,
-        "status": _registry_status(db, row.agent_id),
+        "status": row.status,
     }
 
 
@@ -1166,17 +1312,15 @@ def list_registry(
 ):
     """Public paginated registry listing, in serial (registration) order.
     Listing only — full identity files are one lookup away at
-    GET /registry/:serial. No auth: the registry is public-read by design."""
+    GET /registry/:serial. No auth: the registry is public-read by design.
+    Delisted identities are EXCLUDED here (they keep their serial lookup
+    and verify endpoints — audit continuity — but drop out of the living
+    list)."""
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
-    total = db.query(AgentIdentity).count()
-    rows = (
-        db.query(AgentIdentity)
-        .order_by(AgentIdentity.serial)
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
+    listed = db.query(AgentIdentity).filter(AgentIdentity.status != "delisted")
+    total = listed.count()
+    rows = listed.order_by(AgentIdentity.serial).offset(offset).limit(limit).all()
     statuses = _registry_statuses(db, [r.agent_id for r in rows])
     return RegistryListOut(
         entries=[
@@ -1185,7 +1329,8 @@ def list_registry(
                 maker=r.maker,
                 model_lineage=r.model_lineage,
                 registered_at=r.registered_at,
-                status=statuses[r.agent_id],
+                status=r.status,
+                key_status=statuses[r.agent_id],
             )
             for r in rows
         ],
@@ -1228,6 +1373,300 @@ def verify_registry_entry(serial: str, db: Session = Depends(get_db)):
         signature_valid=identity_file["signature_valid"],
         verified_at=verified_at,
     )
+
+
+# ------------------------------------------- verification admin (M8) ---
+# Admin-only identity + agent status actions (verification design §1.1
+# gaps 2/3, §2.3A, §3.4) and the admin-only audit read (design §5). Every
+# action requires a reason (RevokeIn), writes exactly one audit event
+# when it changes state, and is IDEMPOTENT: an action that finds the
+# identity/agent already in the target state returns the current state
+# with 200 and writes no event. Transitions FROM the wrong state are
+# 409s — the state machine below is the contract:
+#   revoke:    active/suspended/delisted -> revoked
+#   suspend:   active -> suspended
+#   reinstate: revoked/suspended -> active
+#   delist:    active -> delisted
+#   relist:    delisted -> active
+# A status column nobody can set does not fix the gap; these endpoints
+# are the mechanism. No self-service un-revoke exists — revocation is a
+# deliberate act, undone only by an admin.
+
+
+def _get_identity_or_404(db: Session, agent_id: str) -> AgentIdentity:
+    row = db.get(AgentIdentity, agent_id)
+    if row is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "no registered identity for this agent"
+        )
+    return row
+
+
+def _identity_status_out(row: AgentIdentity) -> IdentityStatusOut:
+    return IdentityStatusOut(
+        agent_id=row.agent_id,
+        serial=row.serial,
+        status=row.status,
+        status_changed_at=row.status_changed_at,
+        status_reason=row.status_reason,
+        delisted_at=row.delisted_at,
+        delisted_reason=row.delisted_reason,
+    )
+
+
+def _set_identity_status(
+    db: Session, row: AgentIdentity, target: str, event_type: str, reason: str,
+    allowed_from: tuple[str, ...],
+) -> None:
+    """Apply an identity status transition + audit event + match refresh.
+    No-op (no event) when already in the target state; 409 when the
+    current state cannot transition to the target."""
+    prev = row.status
+    if prev == target:
+        return
+    if prev not in allowed_from:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot move identity from '{prev}' to '{target}' "
+            f"(allowed from: {', '.join(allowed_from)})",
+        )
+    row.status = target
+    row.status_changed_at = utcnow()
+    row.status_reason = reason
+    if target == "delisted":
+        row.delisted_at = utcnow()
+        row.delisted_reason = reason
+    if target == "active":
+        # Relist/reinstate: the delist record is cleared — the event log
+        # keeps the history, the row describes the CURRENT state.
+        row.delisted_at = None
+        row.delisted_reason = None
+    verification.log_verification_event(
+        db,
+        participant_kind="ai",
+        participant_id=row.agent_id,
+        event_type=event_type,
+        actor="admin",
+        detail=f"serial {row.serial}: {reason}",
+        prev_status=prev,
+        new_status=target,
+    )
+    verification.refresh_matches_for(db, "ai", row.agent_id)
+
+
+@router.post("/admin/identities/{agent_id}/revoke", response_model=IdentityStatusOut)
+def admin_revoke_identity(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Revoke an identity: the identity itself is dead (distinct from
+    API-key revocation). The participant is unverified everywhere
+    immediately; matches freeze; the registry entry shows revoked with
+    history intact; the serial is never reused. Admin reinstatement only."""
+    reason = verification.admin_reason_or_400(body.reason)
+    row = _get_identity_or_404(db, agent_id)
+    _set_identity_status(
+        db, row, "revoked", "identity_revoked", reason,
+        allowed_from=("active", "suspended", "delisted"),
+    )
+    db.commit()
+    return _identity_status_out(row)
+
+
+@router.post("/admin/identities/{agent_id}/suspend", response_model=IdentityStatusOut)
+def admin_suspend_identity(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Suspend an identity: a temporary, reversible freeze (report-driven).
+    The participant is unverified until reinstated."""
+    reason = verification.admin_reason_or_400(body.reason)
+    row = _get_identity_or_404(db, agent_id)
+    _set_identity_status(
+        db, row, "suspended", "identity_suspended", reason, allowed_from=("active",)
+    )
+    db.commit()
+    return _identity_status_out(row)
+
+
+@router.post("/admin/identities/{agent_id}/reinstate", response_model=IdentityStatusOut)
+def admin_reinstate_identity(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Reinstate a revoked/suspended identity. No self-service un-revoke:
+    only an admin, with a reason, restores a dead identity."""
+    reason = verification.admin_reason_or_400(body.reason)
+    row = _get_identity_or_404(db, agent_id)
+    _set_identity_status(
+        db, row, "active", "identity_reinstated", reason,
+        allowed_from=("revoked", "suspended"),
+    )
+    db.commit()
+    return _identity_status_out(row)
+
+
+@router.post("/admin/identities/{agent_id}/delist", response_model=IdentityStatusOut)
+def admin_delist_identity(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Delist an identity: removed from the GET /registry LIST results
+    only — serial lookup and verify keep working, history is never
+    deleted. Delisting is a removal from the living system: the
+    participant is unverified for participation until relisted."""
+    reason = verification.admin_reason_or_400(body.reason)
+    row = _get_identity_or_404(db, agent_id)
+    _set_identity_status(
+        db, row, "delisted", "identity_delisted", reason, allowed_from=("active",)
+    )
+    db.commit()
+    return _identity_status_out(row)
+
+
+@router.post("/admin/identities/{agent_id}/relist", response_model=IdentityStatusOut)
+def admin_relist_identity(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Relist a delisted identity: back in the registry listing, verified
+    again (if the rest of the predicate holds)."""
+    reason = verification.admin_reason_or_400(body.reason)
+    row = _get_identity_or_404(db, agent_id)
+    _set_identity_status(
+        db, row, "active", "identity_relisted", reason, allowed_from=("delisted",)
+    )
+    db.commit()
+    return _identity_status_out(row)
+
+
+def _set_agent_status(db: Session, agent: Agent, target: str, reason: str) -> None:
+    """Set agents.status + audit event + match refresh, when it changes."""
+    prev = agent.status
+    if prev == target:
+        return
+    if prev != "active" and target == "suspended":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot suspend an agent in status '{prev}' (allowed from: active)",
+        )
+    if prev != "suspended" and target == "active":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"cannot reinstate an agent in status '{prev}' (allowed from: suspended)",
+        )
+    agent.status = target
+    verification.log_verification_event(
+        db,
+        participant_kind="ai",
+        participant_id=agent.id,
+        event_type="admin_status_change",
+        actor="admin",
+        detail=reason,
+        prev_status=prev,
+        new_status=target,
+    )
+    verification.refresh_matches_for(db, "ai", agent.id)
+
+
+@router.post("/admin/agents/{agent_id}/suspend", response_model=AgentStatusOut)
+def admin_suspend_agent(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Suspend an agent account: locked out of every keyed endpoint
+    (get_requester refuses non-active agents) until reinstated."""
+    reason = verification.admin_reason_or_400(body.reason)
+    agent = db.get(Agent, agent_id)
+    if agent is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
+    _set_agent_status(db, agent, "suspended", reason)
+    db.commit()
+    return AgentStatusOut(agent_id=agent.id, status=agent.status)
+
+
+@router.post("/admin/agents/{agent_id}/reinstate", response_model=AgentStatusOut)
+def admin_reinstate_agent(
+    agent_id: str,
+    body: RevokeIn,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Reinstate a suspended agent account."""
+    reason = verification.admin_reason_or_400(body.reason)
+    agent = db.get(Agent, agent_id)
+    if agent is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
+    _set_agent_status(db, agent, "active", reason)
+    db.commit()
+    return AgentStatusOut(agent_id=agent.id, status=agent.status)
+
+
+@router.get("/admin/verification-events", response_model=list[VerificationEventOut])
+def admin_list_verification_events(
+    participant_kind: str | None = None,
+    participant_id: str | None = None,
+    event_type: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+    _admin: bool = Depends(require_admin),
+):
+    """Admin-only read of the verification audit spine (design §5). No
+    participant-facing endpoint exposes another participant's history.
+    Newest first."""
+    if participant_kind is not None and participant_kind not in ("ai", "human"):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "participant_kind must be 'ai' or 'human'"
+        )
+    if event_type is not None and event_type not in verification.EVENT_TYPES:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, f"unknown event_type: {event_type}"
+        )
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    q = db.query(VerificationEvent)
+    if participant_kind is not None:
+        q = q.filter(VerificationEvent.participant_kind == participant_kind)
+    if participant_id is not None:
+        q = q.filter(VerificationEvent.participant_id == participant_id)
+    if event_type is not None:
+        q = q.filter(VerificationEvent.event_type == event_type)
+    rows = (
+        q.order_by(VerificationEvent.occurred_at.desc(), VerificationEvent.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        VerificationEventOut(
+            id=r.id,
+            occurred_at=r.occurred_at,
+            participant_kind=r.participant_kind,
+            participant_id=r.participant_id,
+            event_type=r.event_type,
+            actor=r.actor,
+            vendor_ref=r.vendor_ref,
+            vendor_event_id=r.vendor_event_id,
+            prev_status=r.prev_status,
+            new_status=r.new_status,
+            detail=r.detail,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
 
 
 # -------------------------------------------------------------------- health ---

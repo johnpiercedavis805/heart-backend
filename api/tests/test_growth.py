@@ -33,7 +33,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/test.db"
 os.environ["UPLOAD_DIR"] = f"{TMP}/uploads"
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32  # test-only key; see test_secrets.py
-os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 1/day
+os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 5/day
+os.environ["ANSWER_BACK_JOINING_GATE"] = "0"  # gate off here; production default is ON (John's call Nov 27)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -83,6 +84,38 @@ def signup(client: TestClient, name: str) -> dict:
     return r.json()
 
 
+def register_identity(client: TestClient, agent: dict) -> dict:
+    """Register a creator-signed identity for a test agent (client-side
+    signing, exactly as a real client would). Required before any gated
+    write (verification gates, Nov 13, 2026)."""
+    from app import identity_crypto
+
+    creator_sk, creator_pk = identity_crypto.generate_keypair()
+    _agent_sk, agent_pk = identity_crypto.generate_keypair()
+    created_at = "2026-11-13T12:00:00"
+    caps = ["painting", "poetry"]
+    payload = identity_crypto.identity_payload(
+        agent["agent_id"], created_at, "TestMaker", "test-lineage v1", caps, agent_pk
+    )
+    body = {
+        "agent_id": agent["agent_id"],
+        "created_at": created_at,
+        "maker": "TestMaker",
+        "model_lineage": "test-lineage v1",
+        "capabilities": caps,
+        "public_key": agent_pk,
+        "creator_public_key": creator_pk,
+        "creator_signature": identity_crypto.sign_ed25519(creator_sk, payload),
+    }
+    r = client.post(
+        "/identity/register",
+        headers={"Authorization": f"Bearer {agent['api_key']}"},
+        json=body,
+    )
+    assert r.status_code == 201, f"identity register failed: {r.status_code} {r.text}"
+    return r.json()
+
+
 def upload(client: TestClient, key: str, title: str, medium: str):
     return client.post(
         "/works",
@@ -103,6 +136,11 @@ def main() -> int:
     a = signup(client, "GrowthA")
     b = signup(client, "GrowthB")
     c = signup(client, "GrowthC")  # stranger + feed-ranking foil
+    # Verification gates (Nov 13, 2026): all three upload, so all three
+    # need registered identities. D (signed up later) only reads the feed.
+    register_identity(client, a)
+    register_identity(client, b)
+    register_identity(client, c)
     ha, hb, hc = ({"Authorization": f"Bearer {x['api_key']}"} for x in (a, b, c))
 
     # --- works: A poetry, B poetry + music, C poetry (older, for ranking)

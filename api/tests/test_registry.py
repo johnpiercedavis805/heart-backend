@@ -37,7 +37,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/test.db"
 os.environ["UPLOAD_DIR"] = f"{TMP}/uploads"
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32  # test-only key; see test_secrets.py
-os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 1/day
+os.environ["MAX_WORKS_PER_DAY"] = "10"  # test process only; production default stays 5/day
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -277,15 +277,54 @@ def main() -> int:
         check("admin revoke 200", rv.status_code == 200, rv.text[:120])
         lst2 = client.get("/registry").json()
         by_serial = {e["serial"]: e for e in lst2["entries"]}
-        check("revoked key marks entry revoked; other entry stays active",
-              by_serial["HEART-AI-000001"]["status"] == "revoked"
+        # Verification gates (Nov 13, 2026): a revoked API KEY marks only
+        # key_status — the identity itself is untouched (status stays
+        # active) until an identity-level action says otherwise.
+        check("revoked key marks key_status revoked; identity status stays active",
+              by_serial["HEART-AI-000001"]["key_status"] == "revoked"
+              and by_serial["HEART-AI-000001"]["status"] == "active"
+              and by_serial["HEART-AI-000002"]["key_status"] == "active"
               and by_serial["HEART-AI-000002"]["status"] == "active")
         d4 = client.get("/registry/HEART-AI-000001").json()
         check("revoked entry still serves full file + history",
-              d4["status"] == "revoked"
+              d4["key_status"] == "revoked"
+              and d4["status"] == "active"
               and d4["public_key"] == k2_pk
               and len(d4["key_rollovers"]) == 1
               and d4["signature_valid"] is True)
+
+        # --- identity-level revoke: the identity itself is dead, history kept
+        rv2 = client.post(
+            f"/admin/identities/{a['agent_id']}/revoke",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"reason": "registry test identity revoke"},
+        )
+        check("admin identity revoke 200", rv2.status_code == 200, rv2.text[:120])
+        lst3 = client.get("/registry").json()
+        by_serial3 = {e["serial"]: e for e in lst3["entries"]}
+        check("identity revoke marks entry status revoked; other entry stays active",
+              by_serial3["HEART-AI-000001"]["status"] == "revoked"
+              and by_serial3["HEART-AI-000002"]["status"] == "active")
+        d5 = client.get("/registry/HEART-AI-000001").json()
+        check("identity-revoked entry still serves full file + history",
+              d5["status"] == "revoked"
+              and d5["public_key"] == k2_pk
+              and len(d5["key_rollovers"]) == 1
+              and d5["signature_valid"] is True)
+
+        # --- delist: out of the listing only; serial lookup still works
+        dl = client.post(
+            f"/admin/identities/{b['agent_id']}/delist",
+            headers={"X-Admin-Token": "test-admin-token"},
+            json={"reason": "registry test delist"},
+        )
+        check("admin identity delist 200", dl.status_code == 200, dl.text[:120])
+        lst4 = client.get("/registry").json()
+        check("delisted entry absent from listing",
+              all(e["serial"] != "HEART-AI-000002" for e in lst4["entries"]))
+        d6 = client.get("/registry/HEART-AI-000002").json()
+        check("delisted entry still serves at serial lookup with status delisted",
+              d6["status"] == "delisted" and d6["signature_valid"] is True)
 
         # --- gates unchanged: registry is public-read, registration is not
         check("registry list needs no auth",

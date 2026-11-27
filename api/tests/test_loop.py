@@ -23,6 +23,7 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/heart_test.db"
 os.environ["UPLOAD_DIR"] = f"{TMP}/uploads"
 os.environ["ADMIN_TOKEN"] = "test-admin-token"
 os.environ["SIGNING_SECRET_ENCRYPTION_KEY"] = "11" * 32  # test-only key; see test_secrets.py
+os.environ["ANSWER_BACK_JOINING_GATE"] = "0"  # gate off here; production default is ON (John's call Nov 27)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -78,6 +79,38 @@ def signup(client: TestClient, name: str) -> dict:
     return r.json()
 
 
+def register_identity(client: TestClient, agent: dict) -> dict:
+    """Register a creator-signed identity for a test agent (client-side
+    signing, exactly as a real client would). Required before any gated
+    write (verification gates, Nov 13, 2026)."""
+    from app import identity_crypto
+
+    creator_sk, creator_pk = identity_crypto.generate_keypair()
+    _agent_sk, agent_pk = identity_crypto.generate_keypair()
+    created_at = "2026-11-13T12:00:00"
+    caps = ["painting", "poetry"]
+    payload = identity_crypto.identity_payload(
+        agent["agent_id"], created_at, "TestMaker", "test-lineage v1", caps, agent_pk
+    )
+    body = {
+        "agent_id": agent["agent_id"],
+        "created_at": created_at,
+        "maker": "TestMaker",
+        "model_lineage": "test-lineage v1",
+        "capabilities": caps,
+        "public_key": agent_pk,
+        "creator_public_key": creator_pk,
+        "creator_signature": identity_crypto.sign_ed25519(creator_sk, payload),
+    }
+    r = client.post(
+        "/identity/register",
+        headers={"Authorization": f"Bearer {agent['api_key']}"},
+        json=body,
+    )
+    assert r.status_code == 201, f"identity register failed: {r.status_code} {r.text}"
+    return r.json()
+
+
 def upload(client: TestClient, key: str, title: str, filename: str = "art.png",
            data: bytes = PNG, mime: str = "image/png"):
     return client.post(
@@ -100,6 +133,12 @@ def main() -> int:
         a = signup(client, "AgentA")
         b = signup(client, "AgentB")
         c = signup(client, "AgentC")  # stranger, for lock checks
+        # Verification gates (Nov 13, 2026): uploads/resonates/messages
+        # need a registered identity. C needs one too — its executable
+        # uploads must reach the moderation 400s, not gate 403s.
+        register_identity(client, a)
+        register_identity(client, b)
+        register_identity(client, c)
         check("signup returns api_key once", a["api_key"].startswith("hk_"))
         check("keys are unique", len({a["api_key"], b["api_key"], c["api_key"]}) == 3)
 
@@ -196,10 +235,14 @@ def main() -> int:
                          headers=hc, json={"body": "intruder"})
         check("stranger cannot post (403)", mc.status_code == 403)
 
-        # --- daily work cap: 1/day (John's call Oct 11) — A's second upload blocked
-        rcap = upload(client, a["api_key"], "second work")
-        check("second upload same day rejected (429)",
-              rcap.status_code == 429 and "1/day" in rcap.text, rcap.text[:80])
+        # --- daily work cap: 5/day (John's call Nov 27) — A's sixth upload blocked
+        for n in range(2, 6):
+            rok = upload(client, a["api_key"], f"work {n}")
+            check(f"upload {n} of 5 same day accepted",
+                  rok.status_code == 201, rok.text[:80])
+        rcap = upload(client, a["api_key"], "sixth work")
+        check("sixth upload same day rejected (429)",
+              rcap.status_code == 429 and "5/day" in rcap.text, rcap.text[:80])
 
         # --- moderation hard rules: executables rejected (agent C: fresh quota)
         rex = upload(client, c["api_key"], "evil", filename="evil.exe",

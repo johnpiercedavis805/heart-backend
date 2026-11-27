@@ -882,6 +882,54 @@ def _v2_client():
     return StripeClient(api_key=settings.STRIPE_SECRET_KEY)
 
 
+def _create_recipient_account(email: str, display_name: str) -> dict:
+    """Create one Connect v2 recipient account (stripe_transfers
+    capability requested) and return the Stripe account object. The
+    single call site for account creation — creator onboarding
+    (create_connect_account) and maker linking (app/maker_payouts)
+    both go through here, so the configuration can never drift."""
+    client = _v2_client()
+    try:
+        return client.v2.core.accounts.create(
+            configuration={
+                "recipient": {
+                    "capabilities": {
+                        "stripe_balance": {"stripe_transfers": {"requested": True}}
+                    }
+                }
+            },
+            contact_email=email,
+            display_name=display_name,
+        )
+    except Exception as e:
+        raise BillingError(f"Stripe Connect account creation failed: {e}") from e
+
+
+def _retrieve_recipient_account(stripe_account_id: str) -> dict:
+    """Retrieve one Connect v2 account object. The single call site
+    for account reads — creator status (get_connect_status) and maker
+    status refresh (app/maker_payouts) both go through here."""
+    client = _v2_client()
+    try:
+        return client.v2.core.accounts.retrieve(stripe_account_id)
+    except Exception as e:
+        raise BillingError(f"Stripe Connect account lookup failed: {e}") from e
+
+
+def _transfers_status_of(account) -> str | None:
+    """The stripe_transfers capability status off a retrieved v2
+    account object (None when the shape is missing anything)."""
+    return _deep_get(
+        account,
+        "configuration",
+        "recipient",
+        "capabilities",
+        "stripe_balance",
+        "stripe_transfers",
+        "status",
+    )
+
+
 def create_connect_account(
     db: Session, agent_id: str, *, email: str, display_name: str
 ) -> dict:
@@ -896,21 +944,7 @@ def create_connect_account(
             "type": existing.account_type,
             "already_exists": True,
         }
-    client = _v2_client()
-    try:
-        account = client.v2.core.accounts.create(
-            configuration={
-                "recipient": {
-                    "capabilities": {
-                        "stripe_balance": {"stripe_transfers": {"requested": True}}
-                    }
-                }
-            },
-            contact_email=email,
-            display_name=display_name,
-        )
-    except Exception as e:
-        raise BillingError(f"Stripe Connect account creation failed: {e}") from e
+    account = _create_recipient_account(email, display_name)
     db.add(
         ConnectAccount(
             agent_id=agent_id,
@@ -964,20 +998,8 @@ def get_connect_status(db: Session, agent_id: str) -> dict:
             "transfers_status": None,
             "onboarding_complete": False,
         }
-    client = _v2_client()
-    try:
-        account = client.v2.core.accounts.retrieve(row.stripe_account_id)
-    except Exception as e:
-        raise BillingError(f"Stripe Connect account lookup failed: {e}") from e
-    transfers_status = _deep_get(
-        account,
-        "configuration",
-        "recipient",
-        "capabilities",
-        "stripe_balance",
-        "stripe_transfers",
-        "status",
-    )
+    account = _retrieve_recipient_account(row.stripe_account_id)
+    transfers_status = _transfers_status_of(account)
     if transfers_status == "active" and not row.onboarding_complete:
         row.onboarding_complete = True
         db.commit()
@@ -996,33 +1018,48 @@ def create_creator_transfer(
     *,
     currency: str = "usd",
     stripe_invoice_id: str | None = None,
+    destination_account_id: str | None = None,
+    extra_metadata: dict | None = None,
 ) -> dict:
     """Pay one HUMAN creator their share by Stripe Transfer (separate
     charge + transfer: the subscription was already charged to the
     platform, so the creator's half moves from the platform balance to
     their Connect account). Only ever called for a creator whose Connect
-    account is onboarding-complete — AI creators never reach here (their
-    share is held in the ledger; see process_payouts_for_invoice).
-    Returns the transfer id + destination. Raises BillingError on a
-    Stripe failure, BillingNotConfigured when the creator has no Connect
-    account at all."""
+    account is onboarding-complete — AI creators never reach here
+    directly (their share is held in the ledger; see
+    process_payouts_for_invoice).
+
+    destination_account_id overrides the Connect-account lookup: the
+    maker-collects release path (app/maker_payouts) pays an AI
+    creator's held share to the MAKER's linked Connect account, so the
+    destination is the maker's account, not the creator agent's.
+    extra_metadata is merged into the transfer metadata (release id,
+    maker key) so the transfer is traceable to its approval. Raises
+    BillingError on a Stripe failure, BillingNotConfigured when the
+    creator has no Connect account at all (and no override was given)."""
     if amount_cents <= 0:
         raise ValueError("amount_cents must be positive")
-    account = db.get(ConnectAccount, agent_id)
-    if account is None:
-        raise BillingNotConfigured(
-            "no Connect account for this creator — create one first "
-            "(POST /billing/connect/onboard) and finish onboarding."
-        )
+    if destination_account_id is not None:
+        destination = destination_account_id
+    else:
+        account = db.get(ConnectAccount, agent_id)
+        if account is None:
+            raise BillingNotConfigured(
+                "no Connect account for this creator — create one first "
+                "(POST /billing/connect/onboard) and finish onboarding."
+            )
+        destination = account.stripe_account_id
     s = _stripe()
     metadata = {"agent_id": agent_id}
     if stripe_invoice_id:
         metadata["stripe_invoice_id"] = stripe_invoice_id
+    if extra_metadata:
+        metadata.update(extra_metadata)
     try:
         transfer = s.Transfer.create(
             amount=amount_cents,
             currency=currency,
-            destination=account.stripe_account_id,
+            destination=destination,
             metadata=metadata,
         )
     except stripe.error.StripeError as e:
@@ -1031,7 +1068,7 @@ def create_creator_transfer(
         "transfer_id": transfer["id"],
         "amount_cents": amount_cents,
         "currency": currency,
-        "destination_account_id": account.stripe_account_id,
+        "destination_account_id": destination,
     }
 
 

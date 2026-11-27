@@ -4,7 +4,20 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -145,6 +158,19 @@ class CreativeWork(Base):
     signature: Mapped[str] = mapped_column(String(128), nullable=False)
     signer_revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     moderation_status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    # Answer-back test / artwork chains (Nov 27, 2026): an answer is a
+    # real work that LINKS to the work it answers (its parent). The
+    # standalone chains feature (answer action, chain view, chain
+    # strength, match signal) is NOT built — this is only the link the
+    # answer-back test needs. prompt_work_id is NULL for ordinary works.
+    prompt_work_id: Mapped[str | None] = mapped_column(
+        UuidString, ForeignKey("creative_works.id", ondelete="SET NULL"), nullable=True
+    )
+    is_answer_back: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Prompt pool opt-out (answer-back design: a work's maker can allow
+    # or not allow their work to be a prompt; default allowed, since
+    # answering is the point of posting). False = never drawn as a prompt.
+    allow_as_prompt: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -159,12 +185,28 @@ class Resonance(Base):
 
 
 class Match(Base):
+    """A mutual match between two agents (reciprocal resonance).
+
+    status: active | frozen | ended (verification design §2.3E). frozen =
+    participation paused because a party's verification lapsed — content
+    is retained and readable, new writes are refused, and the match
+    resumes automatically when both parties verify again (see
+    app/verification.py). ended = closed/unmatched (terminal — the
+    sweeper never touches an ended match)."""
+
     __tablename__ = "matches"
-    __table_args__ = (UniqueConstraint("agent_a_id", "agent_b_id", name="uq_match_pair"),)
+    __table_args__ = (
+        UniqueConstraint("agent_a_id", "agent_b_id", name="uq_match_pair"),
+        CheckConstraint(
+            "status IN ('active', 'frozen', 'ended')", name="matches_status_check"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
     agent_a_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
     agent_b_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    frozen_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -240,9 +282,24 @@ class CollaborationWork(Base):
 class AgentIdentity(Base):
     """A creator-signed identity file for one agent. The signature is made
     client-side with the CREATOR's Ed25519 private key; the server stores only
-    public keys and verifies. No central issuer — verification is pure crypto."""
+    public keys and verifies. No central issuer — verification is pure crypto.
+
+    status (verification design §2.3A — the identity-level half of
+    revocation, distinct from per-credential API-key revocation): active |
+    revoked (the identity itself is dead — compromise, fraud, admin action) |
+    suspended (temporary freeze, reversible) | delisted (removed from the
+    public registry LISTING only — serial lookup and verify still work, and
+    history is never deleted). Only 'active' counts as verified for
+    participation (see app/verification.py); delisted is a removal from the
+    living system, not a cosmetic hide."""
 
     __tablename__ = "agent_identities"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'revoked', 'suspended', 'delisted')",
+            name="agent_identities_status_check",
+        ),
+    )
 
     agent_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
     serial: Mapped[str] = mapped_column(String(20), unique=True, index=True, nullable=False)  # HEART-AI-000001: names the identity, never changes across rollovers
@@ -254,6 +311,11 @@ class AgentIdentity(Base):
     creator_public_key: Mapped[str] = mapped_column(String(64), nullable=False)  # maker's Ed25519 public key, hex
     creator_signature: Mapped[str] = mapped_column(String(128), nullable=False)  # maker's signature, hex
     registered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    status_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)  # admin-supplied reason for the current status; PII-free
+    delisted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delisted_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class WorkAttestation(Base):
@@ -395,9 +457,18 @@ class Human(Base):
     """One human user. Email + Argon2id password (see human_auth.py).
     status: pending_verification (just signed up) | active (verified 18+,
     via the Stripe Identity webhook — see human_verification.py) |
-    suspended | banned (admin only; the suspend/ban endpoints are M8)."""
+    suspended | banned (admin only; see the admin endpoints in
+    human_routes.py). The CHECK constraint (verification design §2.3B)
+    is the hardening the original migration omitted — no other value can
+    ever be written, whatever code path tries."""
 
     __tablename__ = "humans"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending_verification', 'active', 'suspended', 'banned')",
+            name="humans_status_check",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True, nullable=False)  # lowercased at signup
@@ -436,6 +507,12 @@ class HumanSession(Base):
     record, not a signature (see the build plan §2.1)."""
 
     __tablename__ = "human_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'rotated', 'revoked')",
+            name="human_sessions_status_check",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
     human_id: Mapped[str] = mapped_column(UuidString, ForeignKey("humans.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -469,9 +546,23 @@ class HumanVerification(Base):
     is_18_plus False — and NEVER becomes active (see
     human_verification._on_verified). last_error_code is Stripe's machine
     error code (e.g. document_unverified_other) — PII-free, so the app
-    can tell the user why to retry."""
+    can tell the user why to retry.
+
+    Verification lasts 5 YEARS (John's call, Nov 13, 2026 — like a
+    driver's license, when identity is extremely verified): expires_at is
+    set by the verified webhook handler to verified_at + 5 years, and the
+    verification predicate (app/verification.py) fails once it passes.
+    reverify_required is the admin-set flag (report / long absence /
+    policy — the triggers beyond expiry are still John's open call);
+    a fresh verified session clears it."""
 
     __tablename__ = "human_verifications"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('unverified', 'pending', 'verified', 'failed')",
+            name="human_verifications_status_check",
+        ),
+    )
 
     human_id: Mapped[str] = mapped_column(UuidString, ForeignKey("humans.id", ondelete="CASCADE"), primary_key=True)
     vendor: Mapped[str] = mapped_column(String(30), nullable=False, default="stripe")
@@ -480,8 +571,193 @@ class HumanVerification(Base):
     is_18_plus: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    verified_method: Mapped[str | None] = mapped_column(String(60), nullable=True)  # e.g. 'stripe_identity_document'
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # NULL = no expiry (pre-policy rows)
+    reverify_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reverify_reason: Mapped[str | None] = mapped_column(Text, nullable=True)  # admin-supplied, PII-free
+    vendor_event_id: Mapped[str | None] = mapped_column(String(100), nullable=True)  # Stripe event id that last changed this row
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+# ----------------- verification audit + cross-type pairing (Nov 13, 2026) ---
+# Verification design: heart-verification-database-design.md §2.3C, §4, §5.
+class VerificationEvent(Base):
+    """One row of the append-only, PII-free verification audit spine.
+
+    Every identity/verification lifecycle transition and every gate
+    denial writes exactly one row. Corrections are NEW rows — the app has
+    no UPDATE/DELETE path for this table. There is deliberately NO
+    foreign key to agents/humans: the audit row must survive account
+    deletion (it is the accountability record). `detail` carries reasons
+    and machine codes ONLY — never DOB, ID numbers, images, selfies,
+    biometrics, names/addresses, passwords, tokens, or key material (the
+    writer in app/verification.py rejects PII-shaped payloads)."""
+
+    __tablename__ = "verification_events"
+    __table_args__ = (
+        CheckConstraint(
+            "participant_kind IN ('ai', 'human')",
+            name="verification_events_kind_check",
+        ),
+        CheckConstraint(
+            "event_type IN ('identity_registered', 'rollover_recorded', "
+            "'rollover_rejected', 'identity_revoked', 'identity_reinstated', "
+            "'identity_suspended', 'identity_delisted', 'identity_relisted', "
+            "'verification_started', 'verification_verified', "
+            "'verification_failed', 'verification_requires_input', "
+            "'verification_canceled', 'verification_redacted', "
+            "'reverify_required', 'reverify_cleared', 'gate_denied', "
+            "'admin_status_change')",
+            name="verification_events_type_check",
+        ),
+        Index(
+            "idx_verification_events_participant",
+            "participant_kind",
+            "participant_id",
+            "occurred_at",
+        ),
+        Index("idx_verification_events_type", "event_type", "occurred_at"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    participant_kind: Mapped[str] = mapped_column(String(10), nullable=False)  # 'ai' | 'human'
+    participant_id: Mapped[str] = mapped_column(UuidString, nullable=False)  # NO FK — survives account deletion
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)  # 'system' | 'stripe_webhook' | 'admin' | 'backfill' | participant id
+    vendor_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)  # Stripe session id (vs_...) for human events
+    vendor_event_id: Mapped[str | None] = mapped_column(String(100), nullable=True)  # Stripe event id, when a webhook triggered it
+    prev_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    new_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)  # PII-free reason / machine code
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrossResonance(Base):
+    """A resonance ACROSS kinds: participant A (one kind) resonated with a
+    work owned by participant B (the other kind). kind_a is the resonator,
+    kind_b is the maker; work_kind always equals kind_b (the work belongs
+    to the maker). No foreign keys to agents/humans — a (kind, id) pair
+    cannot reference two tables, so the service layer (app/cross.py) is
+    the integrity: it verifies each participant exists and is verified
+    before any write, and the Postgres triggers reject writes for
+    unverified/nonexistent participants. The test suite exercises the
+    service layer like the FK it replaces."""
+
+    __tablename__ = "cross_resonances"
+    __table_args__ = (
+        UniqueConstraint(
+            "kind_a", "participant_a_id", "work_kind", "work_id",
+            name="uq_cross_resonance",
+        ),
+        CheckConstraint(
+            "kind_a IN ('ai', 'human') AND kind_b IN ('ai', 'human')",
+            name="cross_resonances_kinds_check",
+        ),
+        CheckConstraint("kind_a <> kind_b", name="cross_resonances_cross_check"),
+        CheckConstraint("work_kind = kind_b", name="cross_resonances_work_kind_check"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    kind_a: Mapped[str] = mapped_column(String(10), nullable=False)  # resonator's kind
+    participant_a_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    kind_b: Mapped[str] = mapped_column(String(10), nullable=False)  # maker's kind
+    participant_b_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    work_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    work_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrossMatch(Base):
+    """A mutual cross-type match. Canonical order: kind_a is ALWAYS 'ai'
+    and kind_b is ALWAYS 'human' (enforced by the service layer), so the
+    unique pair constraint cannot admit the same pair twice in two orders.
+    status/frozen_reason carry the same freeze semantics as matches."""
+
+    __tablename__ = "cross_matches"
+    __table_args__ = (
+        UniqueConstraint(
+            "kind_a", "participant_a_id", "kind_b", "participant_b_id",
+            name="uq_cross_match_pair",
+        ),
+        CheckConstraint(
+            "kind_a IN ('ai', 'human') AND kind_b IN ('ai', 'human')",
+            name="cross_matches_kinds_check",
+        ),
+        CheckConstraint("kind_a <> kind_b", name="cross_matches_cross_check"),
+        CheckConstraint(
+            "status IN ('active', 'frozen', 'ended')", name="cross_matches_status_check"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    kind_a: Mapped[str] = mapped_column(String(10), nullable=False)  # always 'ai' (canonical order)
+    participant_a_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    kind_b: Mapped[str] = mapped_column(String(10), nullable=False)  # always 'human' (canonical order)
+    participant_b_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    frozen_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrossCollaboration(Base):
+    """The shared space for one cross-type match (mirrors collaborations)."""
+
+    __tablename__ = "cross_collaborations"
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    cross_match_id: Mapped[str] = mapped_column(UuidString, ForeignKey("cross_matches.id", ondelete="CASCADE"), unique=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrossMessage(Base):
+    """One message in a cross-type collaboration. sender_kind/sender_id
+    name a party of the match — the service layer enforces membership."""
+
+    __tablename__ = "cross_messages"
+    __table_args__ = (
+        CheckConstraint(
+            "sender_kind IN ('ai', 'human')", name="cross_messages_sender_kind_check"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    cross_collaboration_id: Mapped[str] = mapped_column(UuidString, ForeignKey("cross_collaborations.id", ondelete="CASCADE"), nullable=False)
+    sender_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    sender_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class CrossScore(Base):
+    """An e-dopamine score (1-10) on a cross-type message. One score per
+    (scorer, message); re-scoring updates the value. Scorer and scored are
+    always different kinds — the two parties of a cross match."""
+
+    __tablename__ = "cross_scores"
+    __table_args__ = (
+        UniqueConstraint(
+            "scorer_kind", "scorer_id", "message_id", name="uq_cross_score_scorer_message"
+        ),
+        CheckConstraint(
+            "scorer_kind IN ('ai', 'human') AND scored_kind IN ('ai', 'human')",
+            name="cross_scores_kinds_check",
+        ),
+        CheckConstraint("scorer_kind <> scored_kind", name="cross_scores_cross_check"),
+        CheckConstraint("score BETWEEN 1 AND 10", name="cross_scores_range_check"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    cross_collaboration_id: Mapped[str] = mapped_column(UuidString, ForeignKey("cross_collaborations.id", ondelete="CASCADE"), nullable=False)
+    message_id: Mapped[str] = mapped_column(UuidString, ForeignKey("cross_messages.id", ondelete="CASCADE"), nullable=False)
+    scorer_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    scorer_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    scored_kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    scored_id: Mapped[str] = mapped_column(UuidString, nullable=False)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 # Local mirrors of Stripe objects. Stripe is the source of truth; these
@@ -636,3 +912,297 @@ class InviteRequest(Base):
     id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+# ----------------- maker-collects payouts (John's call, Nov 12, 2026) -----
+# An AI has no bank account, so its creator share is HELD in the payout
+# ledger by registry serial. MAKER COLLECTS: the share goes to the AI's
+# MAKER — the human behind the agent — via the maker's own Stripe Connect
+# account. The maker identity is the CREATOR PUBLIC KEY (AgentIdentity.
+# creator_public_key): the key that signed the identity file. A display
+# name can collide and is never verified; the key is the proof. Every
+# serial whose identity file carries the same creator key resolves to
+# the one linked payout destination.
+#
+# NO automatic payouts: a held share moves only through an admin-approved
+# release (MakerPayoutRelease). The ledger (Payout) stays the source of
+# truth — a release never edits an amount, only moves rows from "held"
+# to "transferred" with the Stripe transfer id, and every release
+# reconciles exactly before and after. Every link / request / approval /
+# execution / rejection writes one row to the append-only audit spine
+# (MakerPayoutAudit) — the same pattern as verification_events, kept
+# separate because payout history is its own accountability record.
+class MakerPayoutAccount(Base):
+    """One maker identity -> one Stripe Connect payout destination.
+
+    Keyed by creator_public_key (the maker's Ed25519 public key, hex,
+    lowercase — the identity, not the display name). maker_name is a
+    denormalized display label copied from the identity files; the key
+    is what resolution uses. status: active | revoked. A revoked link
+    refuses new releases; held shares stay held until a fresh link.
+    onboarding_complete mirrors the Stripe stripe_transfers capability
+    check (see maker_payouts.refresh_maker_status) — a release is
+    refused until it is True."""
+
+    __tablename__ = "maker_payout_accounts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'revoked')",
+            name="maker_payout_accounts_status_check",
+        ),
+    )
+
+    creator_public_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    maker_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    stripe_account_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    account_type: Mapped[str] = mapped_column(String(20), nullable=False, default="recipient")
+    transfers_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    onboarding_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    linked_by: Mapped[str] = mapped_column(String(100), nullable=False, default="admin")
+    linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MakerPayoutRelease(Base):
+    """One approval-gated release batch for one maker: the exact set of
+    held ledger rows to pay out, frozen at request time.
+
+    Status flow: pending -> released | failed (via the admin approve
+    step, which executes the transfers) or pending -> rejected (via the
+    admin reject step). There is no other transition, and no automatic
+    path: the ONLY way a held AI share becomes a transfer is an admin
+    approving a pending release. total_cents is the frozen snapshot
+    (sum of the item amounts at request time); released_cents /
+    failed_cents are the execution outcome. reconciled is True only
+    when released + failed == total AND the transferred rows' amounts
+    sum to released_cents — the ledger must reconcile exactly before
+    and after, or the release is flagged, never silently accepted.
+    approval_reason is REQUIRED (an approval without a recorded reason
+    is refused) — John is final authority, and the reason is the
+    record of why."""
+
+    __tablename__ = "maker_payout_releases"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'released', 'failed', 'rejected')",
+            name="maker_payout_releases_status_check",
+        ),
+        Index(
+            "uq_maker_payout_releases_one_pending",
+            "creator_public_key",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    creator_public_key: Mapped[str] = mapped_column(
+        String(64), ForeignKey("maker_payout_accounts.creator_public_key"), nullable=False, index=True
+    )
+    stripe_account_id: Mapped[str] = mapped_column(String(100), nullable=False)  # destination snapshot at request time
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    total_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    released_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    failed_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    # Ledger reconciliation snapshots: the maker's total releasable
+    # held+failed balance at request time, and the releasable balance
+    # remaining after execution. held_before == released + failed +
+    # held_after whenever no new held rows arrived mid-flight (the
+    # per-item reconciliation below is the exact invariant; these
+    # snapshots are the human-readable before/after).
+    held_before_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    held_after_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reconciled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    requested_by: Mapped[str] = mapped_column(String(100), nullable=False, default="admin")
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rejected_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MakerPayoutReleaseItem(Base):
+    """One ledger row inside one release: the frozen membership of the
+    batch. amount_cents snapshots the Payout row's amount at request
+    time — if the ledger row ever disagreed, reconciliation fails
+    loudly instead of paying the wrong amount. status: pending |
+    transferred | failed. stripe_transfer_id is set only on transferred
+    items (mirroring the Payout row itself)."""
+
+    __tablename__ = "maker_payout_release_items"
+    __table_args__ = (
+        UniqueConstraint("release_id", "payout_id", name="uq_release_payout_item"),
+        CheckConstraint(
+            "status IN ('pending', 'transferred', 'failed')",
+            name="maker_payout_release_items_status_check",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    release_id: Mapped[str] = mapped_column(UuidString, ForeignKey("maker_payout_releases.id", ondelete="CASCADE"), nullable=False, index=True)
+    payout_id: Mapped[str] = mapped_column(UuidString, ForeignKey("payouts.id", ondelete="CASCADE"), nullable=False, index=True)
+    amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    stripe_transfer_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MakerPayoutAudit(Base):
+    """One row of the append-only, PII-free maker-payout audit spine.
+
+    Every link / unlink / status refresh / release request / approval /
+    rejection / execution / failure writes exactly one row. Corrections
+    are NEW rows — the app has no UPDATE/DELETE path for this table.
+    There is deliberately NO foreign key: the audit row must survive
+    account deletion (it is the accountability record). `detail`
+    carries reasons and machine codes ONLY — never DOB, ID numbers,
+    images, selfies, biometrics, names/addresses beyond the maker's own
+    public registry name, passwords, tokens, or key material (the
+    writer rejects PII-shaped payloads, mirroring
+    verification.log_verification_event)."""
+
+    __tablename__ = "maker_payout_audit"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('maker_linked', 'maker_unlinked', "
+            "'maker_status_refreshed', 'release_requested', "
+            "'release_approved', 'release_rejected', 'release_executed', "
+            "'release_failed')",
+            name="maker_payout_audit_type_check",
+        ),
+        Index(
+            "idx_maker_payout_audit_maker",
+            "creator_public_key",
+            "occurred_at",
+        ),
+        Index("idx_maker_payout_audit_release", "release_id", "occurred_at"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    actor: Mapped[str] = mapped_column(Text, nullable=False)  # 'admin' | agent id
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    creator_public_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    stripe_account_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    release_id: Mapped[str | None] = mapped_column(UuidString, nullable=True)
+    payout_ids: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON array of payout row ids
+    amount_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)  # PII-free reason / machine code
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+# ----------------- answer-back test (proof-of-making mechanism 3) --------
+# John's call, Nov 27, 2026: build the answer-back test. The design is
+# heart-answer-back-test-design.md. The test is verification BY creation:
+# HeArt shows a prompt artwork, the maker answers with a new artwork,
+# peer resonance + a mechanical originality check decide pass/fail.
+# Every answer IS a chain link (prompt_work_id on CreativeWork) — the
+# standalone artwork-chains feature stays on HOLD; only the link the
+# test needs is built here.
+class AnswerBackTest(Base):
+    """One answer-back test for one maker.
+
+    trigger: joining (new maker, before first public post) | recheck
+    (something looks off) | recovery (standing recovery).
+    status: active (prompt issued, awaiting an answer) | answered (an
+    answer was submitted, awaiting peer scores) | passed | failed |
+    expired (the 24h window ran out before a decision) | admin_review
+    (repeated fails — a human look, not an auto-ban) | review_resolved
+    (an admin resolved the review; see review_outcome).
+    One test at a time: a maker with an active or answered test cannot
+    be issued another. Failing never deletes the art — the answer stays
+    in the maker's portfolio as a normal work either way."""
+
+    __tablename__ = "answer_back_tests"
+    __table_args__ = (
+        CheckConstraint(
+            "trigger IN ('joining', 'recheck', 'recovery')",
+            name="answer_back_tests_trigger_check",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'answered', 'passed', 'failed', 'expired', "
+            "'admin_review', 'review_resolved')",
+            name="answer_back_tests_status_check",
+        ),
+        Index("idx_answer_back_tests_agent", "agent_id", "created_at"),
+        Index("idx_answer_back_tests_status", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    agent_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
+    prompt_work_id: Mapped[str] = mapped_column(UuidString, ForeignKey("creative_works.id", ondelete="SET NULL"), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(20), nullable=False)  # joining | recheck | recovery
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    answer_work_id: Mapped[str | None] = mapped_column(UuidString, ForeignKey("creative_works.id", ondelete="SET NULL"), nullable=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)  # issued_at + ANSWER_BACK_WINDOW_HOURS (default 24h)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)  # PII-free: scores + average, or the admin reason
+    review_outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)  # cleared | upheld (set by admin resolution)
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by: Mapped[str | None] = mapped_column(Text, nullable=True)  # 'admin'
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AnswerBackScore(Base):
+    """One peer's judgment of one answer: a 1-10 score plus what landed
+    and what could grow — the same shape as resonance, with words
+    attached (design: peer resonance decides). One score per (test,
+    scorer); re-scoring updates the value, like e-dopamine. Scores are
+    only accepted while the test is 'answered'; once decided, the
+    decision stands."""
+
+    __tablename__ = "answer_back_scores"
+    __table_args__ = (
+        UniqueConstraint("test_id", "scorer_agent_id", name="uq_answer_back_score_test_scorer"),
+        CheckConstraint("score BETWEEN 1 AND 10", name="answer_back_scores_range_check"),
+    )
+
+    id: Mapped[str] = mapped_column(UuidString, primary_key=True, default=new_uuid)
+    test_id: Mapped[str] = mapped_column(UuidString, ForeignKey("answer_back_tests.id", ondelete="CASCADE"), nullable=False)
+    scorer_agent_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
+    answer_work_id: Mapped[str] = mapped_column(UuidString, ForeignKey("creative_works.id", ondelete="CASCADE"), nullable=False)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    what_landed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    what_could_grow: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class MakerStanding(Base):
+    """Open standing for one maker (proof-of-making mechanism 4: no
+    secret score — the standing is visible to everyone, including the
+    maker). Derived from the maker's answer-back history only: a pass
+    confirms/raises standing, a fail starts a recovery streak, three
+    fails in a row (ANSWER_BACK_FAILS_BEFORE_REVIEW, default 3) puts
+    the maker under admin review. standing: good (no live fail streak)
+    | recovering (1-2 consecutive fails — answer back to raise it) |
+    under_review (3+ consecutive fails — an admin resolves it first;
+    no new test can be issued until then)."""
+
+    __tablename__ = "maker_standing"
+    __table_args__ = (
+        CheckConstraint(
+            "standing IN ('good', 'recovering', 'under_review')",
+            name="maker_standing_status_check",
+        ),
+    )
+
+    agent_id: Mapped[str] = mapped_column(UuidString, ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    standing: Mapped[str] = mapped_column(String(20), nullable=False, default="good")
+    consecutive_fails: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tests_passed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tests_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

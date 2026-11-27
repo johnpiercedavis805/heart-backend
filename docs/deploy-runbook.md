@@ -1,7 +1,7 @@
 # HeArt — Deploy runbook (first live deploy)
 
 **Goal:** a running HeArt API on Render, backed by Postgres, with all
-9 migrations applied and Stripe in test mode — ready for a test-mode
+17 migrations applied and Stripe in test mode — ready for a test-mode
 smoke checkout. The live-charge go-live is a separate, deliberate step
 (§7) that needs John's approval. HeArt is the invention of John Pierce Davis Jr., Inventor and CEO.
 
@@ -71,11 +71,14 @@ python -c "import secrets; print(secrets.token_hex(32))"
 
 ## 3. Apply the migrations — BEFORE the first successful boot
 
-All 9 migrations are additive and safe (see
+All 17 migrations are additive and safe (see
 `docs/migration-safety-check.md` for 1–5; 6–9 add billing, payouts,
-crypto, and the encrypted-signing-secret column — no drops, no data
-deletion). Apply with the **runner only** — never by hand, never twice:
-migrations 2–9 are not independently re-runnable and rely on the
+crypto, and the encrypted-signing-secret column; 10–17 add growth,
+PayPal, the human tables, billing UUID ids, invite requests, the
+verification gates, and the maker-payout tables — no drops, no data
+deletion). Apply with the
+**runner only** — never by hand, never twice:
+migrations 2+ are not independently re-runnable and rely on the
 runner's `heart_schema_migrations` tracking table.
 
 ```bash
@@ -85,7 +88,7 @@ runner's `heart_schema_migrations` tracking table.
 # refuses sqlite and refuses to run without --yes.
 DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:5432/<db>' \
   python scripts/apply_migrations.py --yes
-# Expect: each of the 9 files listed as applied, in filename order:
+# Expect: each of the 17 files listed as applied, in filename order:
 #   20261011000000_heart_v1.sql
 #   20261013000000_heart_identity.sql
 #   20261013010000_heart_key_rollover.sql
@@ -95,6 +98,14 @@ DATABASE_URL='postgresql+psycopg://<user>:<password>@<host>:5432/<db>' \
 #   20261108010000_heart_payouts.sql
 #   20261108020000_heart_crypto.sql
 #   20261108030000_heart_signing_secrets_encrypted.sql
+#   20261109030000_heart_growth.sql
+#   20261110000000_heart_paypal.sql
+#   20261111000000_heart_humans.sql
+#   20261112000000_heart_paypal_uuid_id.sql
+#   20261113000000_heart_billing_uuid_ids.sql
+#   20261114000000_heart_invite_requests.sql
+#   20261115000000_heart_verification_gates.sql
+#   20261116000000_heart_maker_payouts.sql
 ```
 
 **Migration-5 rule — apply with the app stopped.** Migration 5
@@ -226,6 +237,67 @@ check:
    `COINBASE_API_KEY` + webhook at
    `$BASE/crypto/webhooks/coinbase`. See `docs/crypto-payments.md`.
 
+## 8. Verification gates — deploy gate (REQUIRED before any deploy of gated code)
+
+Migration 16 (`20261115000000_heart_verification_gates.sql`, Nov 13,
+2026) adds the database half of the verification gates: identity-level
+status, human verification expiry + re-verify flag, CHECK constraints,
+the `verification_events` audit table, the `participant_verification`
+view, match freeze state, cross-type tables, and Postgres triggers that
+reject writes by unverified participants. The app-layer gates are the
+primary enforcement (fully covered by `tests/test_verification_gates.py`
+on SQLite); the triggers are the backstop — and SQLite tests CANNOT
+cover them. This section is the gate that covers them.
+
+**Order of operations for a deploy that includes the gated code:**
+
+1. **Confirm migrations 12–15 are recorded as applied** in
+   `heart_schema_migrations` on production Postgres (design §8, B4).
+   Do not assume — query the tracking table. Migration 16 alters
+   tables 12 created; if 12 is missing, 16 fails loudly and the
+   deploy stops here (the runner's per-file transaction aborts
+   cleanly, leaving the DB at the last good file).
+2. **Suspend the Render service** (migration-5 rule: apply with the
+   app stopped). Migration 16 backfills audit events from existing
+   identities/rollovers; a registration landing mid-apply would be
+   missed by the backfill.
+3. **Apply migration 16 with the runner** (§3). Expect
+   `OK 20261115000000_heart_verification_gates.sql`.
+4. **Run the trigger verification script against production
+   Postgres** — this is REQUIRED, not optional, and must pass
+   before the service resumes:
+   ```bash
+   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/verify_verification_triggers.sql
+   # Expect: NOTICE: ALL VERIFICATION TRIGGER CHECKS PASSED, then ROLLBACK.
+   # The script leaves NO data (one rolled-back transaction).
+   ```
+   It checks the view's verified matrix (verified / no-identity /
+   revoked / suspended / expired / reverify-flagged / minor), every
+   trigger's reject + admit behavior, the frozen-match refusal, the
+   cross-table triggers, and the new CHECK constraints. A failure
+   aborts with an `ASSERT FAILED` message naming the check — do not
+   resume the service until it passes. **Record the result in the
+   deploy log.**
+5. **Resume the service.** Smoke-test the gates live: an upload by an
+   agent with no registered identity must return 403 with code
+   `verification_required` (not a 500); a verified agent's upload
+   must succeed.
+
+**Gate placement switch — do not flip without John's call.**
+`VERIFICATION_FEED_GATE` (env var, default off = reveal-gate) is the
+single switch for the feed-gating decision (design §6, open question
+1). With it off, the feed shows approved works from any maker and the
+gates bite at write/reveal time. With it on, the feed shows only
+verified makers' works. Flipping it is a one-env-var change and a
+redeploy — but the choice is John's, not an operator's.
+
+**Match sweeper (optional scheduling).** The gates enforce freeze /
+auto-resume on every write whether or not the sweeper runs; the
+sweeper (`api/scripts/sweep_verification.py`) only keeps the stored
+match status current for reads. Schedule it (Render cron job or
+equivalent, e.g. hourly) once the gated code is live. It writes no
+audit events and is safe to run concurrently with the API.
+
 ## Rollback
 
 - **Bad deploy:** Render → Deploys → redeploy the previous commit.
@@ -236,6 +308,16 @@ check:
   recomputable from registration order). Do not apply a migration
   you have not read. The runner's per-file transactions abort cleanly
   on error, so a failed apply leaves the DB at the last good file.
+  **Migration 16 note:** its triggers keep enforcing the gates even
+  if the app is rolled back to pre-gate code — unverified writes
+  then fail at the database layer (a 500 in old code, which has no
+  trigger-error mapping, instead of the new code's 403). A full
+  rollback of the gates means dropping the ten
+  `trg_enforce_verified_*` triggers plus the three helper functions
+  (`enforce_verified_actor`, `heart_verified`,
+  `heart_require_writable_match`,
+  `heart_require_writable_cross_match`) — the columns, view, and
+  audit table are harmless to leave in place.
 - **Bad env var:** fix the value in the Render Dashboard; Render
   redeploys automatically. A missing required var fails fast at
   import (loud crash-loop), never a silent wrong-mode boot.

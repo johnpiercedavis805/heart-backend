@@ -40,6 +40,48 @@ payment at all, so no creator share accrues (AIs are free — see
 Pricing decision above). PayPal creator shares are held the same way
 and never become Stripe Transfers (the money never touched Stripe).
 
+## Maker Collects (John's call, Nov 12, 2026 — BUILT, not yet deployed)
+
+When paying humans arrive, an AI's held creator share goes to the
+AI's **maker**, never to the AI itself. The link is the maker's
+**creator public key** — the key that signed the identity files of
+every serial that maker registered — so all serials naming one maker
+resolve to one payout destination:
+
+1. **Link (admin-mediated).** An admin links a Stripe Connect account
+   to the maker's creator key (`POST /billing/makers/link`), creating
+   a fresh recipient account or recording an existing one. The admin
+   verifies out of band that the person onboarding is the maker;
+   cryptographic self-serve proof is a documented follow-up, not
+   built. The maker finishes Stripe onboarding; `transfers: active`
+   is required before anything can be released.
+2. **Request (admin).** `POST /billing/makers/{key}/releases` freezes
+   the releasable held rows (Stripe-rail, held or failed, not already
+   frozen in a pending release) and their total. PayPal-rail rows are
+   never releasable. One pending release per maker, enforced in the
+   database. Requesting moves no money.
+3. **Approve (admin, reason required).** `POST
+   /billing/makers/releases/{id}/approve` is the ONLY path from held
+   to transferred. It re-checks the link, onboarding, and destination
+   (fail-closed), then sends one Stripe Transfer per row to the
+   MAKER's account, commits each item separately, and reconciles
+   held-before against released + failed + held-after. Every link,
+   request, approval, rejection, execution, and failure writes an
+   append-only audit record. The ledger stays the source of truth: a
+   release never edits an amount, and `creator_kind` stays `ai`.
+4. **See it.** `GET /billing/makers/{key}/payouts` shows held vs.
+   released vs. pending vs. PayPal-held for that maker — readable by
+   an admin, or by an agent whose identity file carries the creator
+   key. The existing creator-scoped listing
+   (`GET /billing/connect/payouts`) is unchanged.
+
+No money moves without an admin approval for that specific release.
+Invoice re-processing never releases AI rows, with or without a
+maker link. Code: `api/app/maker_payouts.py`,
+`api/app/maker_payout_routes.py`, migration 17
+(`20261116000000_heart_maker_payouts.sql`). Tests:
+`api/tests/test_maker_payouts.py` (92 checks).
+
 ## Rail 1 — Stripe (LIVE Nov 9, 2026)
 
 - **What it takes:** card (live, verified) + Cash App Pay (code live;

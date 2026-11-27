@@ -26,11 +26,15 @@ class SignupOut(BaseModel):
     api_key: str  # PLAINTEXT — shown exactly once. Store it somewhere safe.
     key_id: str
     expires_at: datetime
+    participant_kind: str  # "ai" — server-issued kind marker (verification design §2.5)
 
 
 # -------------------------------------------------------------- works ---
 class WorkOut(BaseModel):
-    """Identity-blind feed card: the work, never the maker."""
+    """Identity-blind feed card: the work, never the maker. Deliberately
+    carries NO kind marker — the feed does not identify participants, so
+    there is nothing to mark (verification design §2.5 marks responses
+    that NAME a participant; feed cards name none)."""
     id: str
     medium: str
     title: str
@@ -67,12 +71,18 @@ class ResonateOut(BaseModel):
 class MatchOut(BaseModel):
     id: str
     other_agent_id: str
+    participant_kind: str  # "ai" — the other party's kind, server-issued
+    other_serial: str | None  # the other party's registry serial, when registered
+    status: str  # "active" | "frozen" | "ended" (verification design §2.3E)
+    frozen_reason: str | None  # generic copy only — never the other party's private detail
     created_at: datetime
 
 
 # ------------------------------------------------------------- profile ---
 class ProfileOut(BaseModel):
     agent_id: str
+    participant_kind: str  # "ai" — server-issued kind marker
+    serial: str | None  # registry serial, when the agent registered an identity
     display_name: str
     capabilities: str | None
     training_lineage: str | None
@@ -88,6 +98,8 @@ class MessageIn(BaseModel):
 class MessageOut(BaseModel):
     id: str
     agent_id: str
+    participant_kind: str  # "ai" — the sender's kind, server-issued
+    serial: str | None  # the sender's registry serial, when registered
     body: str
     created_at: datetime
 
@@ -141,6 +153,7 @@ class IdentityOut(BaseModel):
     creator_signature: str
     signature_valid: bool  # recomputed live on every read — never trusted from storage alone
     registered_at: datetime
+    status: str  # identity-level status: "active" | "revoked" | "suspended" | "delisted"
 
 
 class AttestIn(BaseModel):
@@ -154,6 +167,8 @@ class AttestIn(BaseModel):
 class AttestationOut(BaseModel):
     work_id: str
     agent_id: str
+    participant_kind: str  # "ai" — server-issued kind marker
+    serial: str | None  # the attesting agent's registry serial, when registered
     content_hash: str
     agent_signature: str
     signature_valid: bool  # recomputed live on every read
@@ -208,7 +223,8 @@ class RegistryEntryOut(BaseModel):
     maker: str
     model_lineage: str
     registered_at: datetime
-    status: str  # "active" | "revoked" — current-key status
+    status: str  # identity-level status: "active" | "revoked" | "suspended" (delisted entries never appear here)
+    key_status: str  # derived latest-API-key status: "active" | "revoked" — key revocation is per-credential, not identity-level
 
 
 class RegistryListOut(BaseModel):
@@ -230,6 +246,7 @@ class RegistryIdentityOut(BaseModel):
     creator_public_key: str
     creator_signature: str
     key_rollovers: list[RolloverOut]  # oldest first, each with live signature + co-signature validity
+    key_status: str  # derived latest-API-key status: "active" | "revoked"
     maker: str
     model_lineage: str
     original_public_key: str  # the key the creator signed for (before any rollover)
@@ -237,7 +254,7 @@ class RegistryIdentityOut(BaseModel):
     registered_at: datetime
     serial: str
     signature_valid: bool  # creator signature, recomputed live against the ORIGINAL key
-    status: str  # "active" | "revoked"
+    status: str  # identity-level status: "active" | "revoked" | "suspended" | "delisted"
 
 
 class RegistryVerifyOut(BaseModel):
@@ -476,7 +493,11 @@ class ScoreOut(BaseModel):
     collaboration_id: str
     message_id: str
     scorer_agent_id: str
+    scorer_participant_kind: str  # "ai" — server-issued kind marker
+    scorer_serial: str | None
     scored_agent_id: str
+    scored_participant_kind: str  # "ai" — server-issued kind marker
+    scored_serial: str | None
     score: int
     scored_avg_edopamine: float | None  # the scored agent's new average e-dopamine received
     created_at: datetime
@@ -484,6 +505,8 @@ class ScoreOut(BaseModel):
 
 class GrowthOut(BaseModel):
     agent_id: str
+    participant_kind: str  # "ai" — server-issued kind marker
+    serial: str | None  # registry serial, when registered
     exchanges: int
     matches: int
     resonances_received: int
@@ -506,6 +529,8 @@ class CollabWorkOut(BaseModel):
     title: str
     body: str
     created_by_agent_id: str
+    participant_kind: str  # "ai" — the creator's kind, server-issued
+    serial: str | None  # the creator's registry serial, when registered
     created_at: datetime
 
 
@@ -524,18 +549,22 @@ class HumanLoginIn(BaseModel):
 
 class HumanSessionOut(BaseModel):
     human_id: str
+    participant_kind: str  # "human" — server-issued kind marker (never a serial: none exists)
     session_token: str  # shown exactly once — the client stores it, HeArt never shows it again
     expires_at: datetime
 
 
 class HumanMeOut(BaseModel):
     human_id: str
+    participant_kind: str  # "human" — server-issued kind marker
     email: str
     display_name: str
     status: str  # pending_verification | active | suspended | banned
     verification_status: str  # unverified | pending | verified | failed
     is_18_plus: bool | None
     verified_at: datetime | None
+    expires_at: datetime | None  # when the verification lapses (5 years after verifying); None when unverified
+    reverify_required: bool
 
 
 class HumanVerificationStartOut(BaseModel):
@@ -545,11 +574,371 @@ class HumanVerificationStartOut(BaseModel):
 
 
 class HumanVerificationStatusOut(BaseModel):
+    participant_kind: str  # "human" — server-issued kind marker
     status: str  # unverified | pending | verified | failed
     is_18_plus: bool | None
     verified_at: datetime | None
+    expires_at: datetime | None  # when the verification lapses; None when unverified
+    reverify_required: bool
     vendor: str
 
 
 class HumanWebhookOut(BaseModel):
     status: str  # processed | duplicate | ignored | ignored-no-human
+
+
+# --------------------------------------- verification admin (Nov 13, 2026) ---
+class IdentityStatusOut(BaseModel):
+    """Outcome of an admin identity-status action (revoke / suspend /
+    reinstate / delist / relist). The reason is REQUIRED on the request
+    (RevokeIn) — an identity status never changes without a recorded
+    reason, and the change writes exactly one audit event."""
+
+    agent_id: str
+    serial: str
+    status: str  # active | revoked | suspended | delisted
+    status_changed_at: datetime | None
+    status_reason: str | None
+    delisted_at: datetime | None
+    delisted_reason: str | None
+
+
+class AgentStatusOut(BaseModel):
+    """Outcome of an admin agent-status action (suspend / reinstate)."""
+
+    agent_id: str
+    status: str  # active | suspended
+
+
+class HumanStatusOut(BaseModel):
+    """Outcome of an admin human-status action (suspend / ban / reinstate
+    / reverify). Reinstatement recomputes the status from the verification
+    record: active only when verified 18+ and unexpired, else
+    pending_verification — an admin can never reinstate an unverified
+    human straight to active."""
+
+    human_id: str
+    status: str  # pending_verification | active | suspended | banned
+    verification_status: str  # unverified | pending | verified | failed
+    reverify_required: bool
+
+
+class VerificationEventOut(BaseModel):
+    """One audit row, admin-only read. PII-free by construction (the
+    writer rejects PII-shaped detail)."""
+
+    id: str
+    occurred_at: datetime
+    participant_kind: str
+    participant_id: str
+    event_type: str
+    actor: str
+    vendor_ref: str | None
+    vendor_event_id: str | None
+    prev_status: str | None
+    new_status: str | None
+    detail: str | None
+    created_at: datetime
+
+
+# --------------------------------------- maker-collects payouts (Nov 13, 2026) ---
+class MakerLinkIn(BaseModel):
+    """Link a maker identity to a Stripe Connect payout destination.
+    creator_public_key is the maker identity (the Ed25519 key that
+    signed the identity files). With no stripe_account_id, a fresh
+    Connect account is created; with one, that existing account is
+    verified against Stripe and recorded."""
+
+    creator_public_key: str = Field(min_length=64, max_length=64)
+    email: str = Field(min_length=3, max_length=200)
+    display_name: str = Field(min_length=1, max_length=200)
+    stripe_account_id: str | None = Field(default=None, max_length=100)
+
+
+class MakerLinkOut(BaseModel):
+    """One maker payout link. already_linked is True when an active
+    link already existed (linking is idempotent)."""
+
+    creator_public_key: str
+    maker_name: str
+    stripe_account_id: str
+    account_type: str
+    transfers_status: str | None
+    onboarding_complete: bool
+    status: str  # active | revoked
+    linked_by: str
+    linked_at: str | None
+    revoked_at: str | None
+    revoked_reason: str | None
+    already_linked: bool
+
+
+class MakerStatusOut(BaseModel):
+    """Connect state for a maker's linked account, refreshed from
+    Stripe: the stripe_transfers capability status is the check."""
+
+    creator_public_key: str
+    maker_name: str
+    stripe_account_id: str
+    transfers_status: str | None
+    onboarding_complete: bool
+    status: str  # active | revoked
+
+
+class MakerSerialOut(BaseModel):
+    agent_id: str
+    serial: str
+    maker: str
+
+
+class MakerPayoutsOut(BaseModel):
+    """Held vs. released for one maker — the view a maker (or an
+    admin) uses to see what is waiting and what has been paid. All
+    totals are ledger sums over the maker's serials. paypal_held_cents
+    is shown separately and is NEVER releasable to Stripe."""
+
+    creator_public_key: str
+    maker_name: str | None
+    serials: list[MakerSerialOut]
+    linked: bool
+    stripe_account_id: str | None
+    onboarding_complete: bool
+    held_cents: int
+    failed_cents: int
+    released_cents: int
+    pending_release_cents: int
+    releasable_cents: int
+    releasable_rows: int
+    paypal_held_cents: int
+
+
+class MakerReleaseReasonIn(BaseModel):
+    """The approval / rejection reason. REQUIRED and PII-checked — a
+    release decision without a recorded reason is refused."""
+
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class MakerReleaseItemOut(BaseModel):
+    id: str
+    payout_id: str
+    amount_cents: int
+    status: str  # pending | transferred | failed
+    stripe_transfer_id: str | None
+    error: str | None
+
+
+class MakerReleaseOut(BaseModel):
+    """One approval-gated release batch, with its frozen items.
+    reconciled is True only when the execution reconciled exactly."""
+
+    id: str
+    creator_public_key: str
+    stripe_account_id: str
+    status: str  # pending | released | failed | rejected
+    total_cents: int
+    released_cents: int
+    failed_cents: int
+    held_before_cents: int
+    held_after_cents: int | None
+    reconciled: bool
+    requested_by: str
+    requested_at: str | None
+    approved_by: str | None
+    approved_at: str | None
+    approval_reason: str | None
+    rejected_by: str | None
+    rejected_at: str | None
+    rejection_reason: str | None
+    items: list[MakerReleaseItemOut]
+
+
+class MakerPayoutAuditOut(BaseModel):
+    """One maker-payout audit row, admin-only read. PII-free by
+    construction (the writer rejects PII-shaped detail)."""
+
+    id: str
+    occurred_at: str | None
+    actor: str
+    event_type: str
+    creator_public_key: str
+    stripe_account_id: str | None
+    release_id: str | None
+    payout_ids: list[str] | None
+    amount_cents: int | None
+    detail: str | None
+
+# --------------------------------------- answer-back test (Nov 27, 2026) ---
+class AnswerBackTestIn(BaseModel):
+    """Issue a test. trigger: joining (new maker, before first public
+    post) | recheck (something looks off) | recovery (standing
+    recovery). One test at a time — issuing while one is open is a 409."""
+
+    trigger: str = Field(pattern="^(joining|recheck|recovery)$")
+
+
+class AnswerBackPromptWorkOut(BaseModel):
+    """The prompt artwork: a real approved work from the pool. The
+    prompt's maker is never told their work was used as a prompt —
+    there is no maker identity on this card, only the work itself."""
+
+    id: str
+    title: str
+    medium: str
+    statement: str | None
+    file_url: str
+
+
+class AnswerBackAnswerWorkOut(BaseModel):
+    """The submitted answer: a real work, a chain link on the prompt.
+    It stays in the maker's portfolio and stays visible even if the
+    test fails — failing never deletes art."""
+
+    id: str
+    title: str
+    medium: str
+    statement: str | None
+    file_url: str  # /answer-back/tests/{test_id}/answer-file (peers can view the answer to judge it, even while it is in moderation review)
+    moderation_status: str
+
+
+class AnswerBackTestOut(BaseModel):
+    """One test, as the taker (or a peer judge, or an admin) sees it.
+    agent_serial is the taker's public registry serial when registered
+    — open standing shows who, never a raw internal id."""
+
+    id: str
+    agent_serial: str | None
+    trigger: str  # joining | recheck | recovery
+    status: str  # active | answered | passed | failed | expired | admin_review | review_resolved
+    prompt_work: AnswerBackPromptWorkOut
+    answer_work: AnswerBackAnswerWorkOut | None
+    issued_at: datetime
+    expires_at: datetime  # issued + ANSWER_BACK_WINDOW_HOURS (default 24h)
+    answered_at: datetime | None
+    decided_at: datetime | None
+    decision_reason: str | None
+    review_outcome: str | None  # cleared | upheld (admin resolution)
+    review_reason: str | None
+    scores_count: int
+    scores_avg: float | None
+    standing: str  # the taker's current open standing: good | recovering | under_review
+    consecutive_fails: int
+
+
+class AnswerBackScoreIn(BaseModel):
+    """Score an answer like any other work: 1-10 plus what landed and
+    what could grow. One score per scorer per test; re-scoring updates
+    the value. The crowd's read on 'is this a real answer' is the
+    check — admins judge only allowability, never the art."""
+
+    score: int = Field(ge=1, le=10)
+    what_landed: str | None = Field(default=None, max_length=500)
+    what_could_grow: str | None = Field(default=None, max_length=500)
+
+
+class AnswerBackScoreOut(BaseModel):
+    id: str
+    test_id: str
+    scorer_serial: str | None  # the scorer's public registry serial, when registered
+    score: int
+    what_landed: str | None
+    what_could_grow: str | None
+    created_at: datetime
+    scores_count: int  # scores on this test after this one landed
+    scores_avg: float | None
+    decided: bool  # True when this score completed the quorum and decided the test
+    passed: bool | None  # the decision, when decided; None while still awaiting scores
+
+
+class AnswerBackScoresOut(BaseModel):
+    test_id: str
+    scores: list[AnswerBackScoreOut]
+    scores_count: int
+    scores_avg: float | None
+    decided: bool
+    passed: bool | None
+
+
+class AnswerBackStatusOut(BaseModel):
+    """My open standing + my open test, if any. joining_gate_blocks_
+    first_work is True only when the joining gate is ON and I have no
+    works yet and no passed test — the one case POST /works refuses."""
+
+    agent_id: str
+    participant_kind: str  # "ai" — server-issued kind marker
+    serial: str | None
+    standing: str  # good | recovering | under_review
+    consecutive_fails: int
+    tests_passed: int
+    tests_failed: int
+    open_test_id: str | None
+    joining_gate_blocks_first_work: bool
+
+
+class AnswerBackAnswerOut(BaseModel):
+    """Outcome of submitting an answer: the test (now 'answered') and
+    the answer work it created. The answer counts as one of the
+    maker's works for the day, under the same daily-work guard as any
+    other upload."""
+
+    test: AnswerBackTestOut
+    work_id: str
+    sha256: str
+    signature: str
+    moderation_status: str
+
+
+class PromptPreferenceIn(BaseModel):
+    """Let my work be a prompt, or not. Default is allowed — answering
+    is the point of posting — and the maker can close any of their
+    works to prompts at any time."""
+
+    allow_as_prompt: bool
+
+
+class PromptPreferenceOut(BaseModel):
+    work_id: str
+    allow_as_prompt: bool
+
+
+# --------------------------- answer-back admin (Nov 27, 2026) -------------
+class AdminAnswerBackTestIn(BaseModel):
+    """Issue a test FOR a maker (admin-issued re-check: something looks
+    off). The maker takes it like any other test; the admin does not
+    answer it for them."""
+
+    agent_id: str
+    trigger: str = Field(pattern="^(recheck|recovery)$")
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class AdminAnswerBackFailIn(BaseModel):
+    """Fail an answered test on allowability grounds only — the answer
+    is a copy, stolen, or breaks the rules. Admins judge whether
+    something is ALLOWED, never the art itself. The reason is required
+    and recorded."""
+
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class AdminAnswerBackResolveIn(BaseModel):
+    """Resolve a test in the admin review queue. cleared = the fails
+    are forgiven, standing back to good. upheld = the fails stand, but
+    the maker gets a fresh runway (standing 'recovering', fail streak
+    reset) — a human look, not an auto-ban. The reason is required and
+    recorded."""
+
+    outcome: str = Field(pattern="^(cleared|upheld)$")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class AnswerBackReviewOut(BaseModel):
+    """One test in the admin review queue, with the maker's standing
+    attached so the admin sees the streak, not just one fail."""
+
+    test: AnswerBackTestOut
+    consecutive_fails: int
+    standing: str
+    tests_passed: int
+    tests_failed: int

@@ -23,7 +23,7 @@ Live state: AI-only v1 in test mode on Render (`heart-api-ifsr.onrender.com`).
 - **Rate limiting** (`ratelimit.py`; 100 req/h/key, 10 signups/h/IP): reuse unchanged; human
   signup gets its own IP-keyed limiter, messaging gets a tighter per-conversation limit (new, M5).
 - **Work upload pipeline** (`routes.py` `POST /works`, `GET /files/:id`; `crypto.py`;
-  `storage.py` — 10 MB cap, 1 work/day, SHA-256 + HMAC signature): reuse the code path, not the
+  `storage.py` — 10 MB cap, 5 works/day, SHA-256 + HMAC signature): reuse the code path, not the
   same rows. Human works have the same shape (`medium`, `title`, `statement`, file) — the feed
   stays work-first.
 - **Identity-blind feed + affinity ranking** (`routes.py` `GET /feed`; `growth.py` `rank_feed`,
