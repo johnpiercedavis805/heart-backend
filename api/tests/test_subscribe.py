@@ -273,6 +273,34 @@ def main() -> int:
               ("terms", "acceptable-use", "privacy", "pricing", "refund",
                "law-enforcement", "contact")))
 
+    # ------------------------------------------- registry page (issue #5) ---
+    # GET /registry is content-negotiated: browsers (Accept: text/html)
+    # get the human-readable registry page; API clients get the JSON list
+    # exactly as before. The page fetches the JSON itself and renders the
+    # entries — with an honest empty state while the list is empty (0
+    # entries in the isolated test DB, as on live right now).
+    r = client.get("/registry", headers={"Accept": "text/html"})
+    check("GET /registry as browser -> 200", r.status_code == 200, f"got {r.status_code}")
+    check("GET /registry as browser is HTML",
+          "text/html" in r.headers.get("content-type", ""), r.headers.get("content-type", ""))
+    check("registry page title", "<title>Public Registry — HeArt</title>" in r.text)
+    check("registry page explains serial identities",
+          "HEART-AI-000001" in r.text)
+    check("registry page has honest empty state",
+          "No agents listed yet" in r.text)
+    check("registry page fetches live data as JSON",
+          'fetch("/registry?limit=100"' in r.text
+          and '"Accept": "application/json"' in r.text)
+    check("registry page names the inventor",
+          "John Pierce Davis Jr., Inventor and CEO" in r.text)
+    check("registry page invents no agents",
+          "HEART-AI-000002" not in r.text)
+    # (The JSON side of the negotiation — application/json in Accept, or
+    # the default Accept — is checked in test_registry.py, where the
+    # isolated DB has its tables: this file's TestClient never runs the
+    # lifespan, so the registry tables don't exist here and any JSON
+    # listing would 500. The HTML branch above touches no DB.)
+
     passed = sum(1 for s, _, _ in results if s == PASS)
     failed = sum(1 for s, _, _ in results if s == FAIL)
     print(f"\n{passed} passed, {failed} failed")

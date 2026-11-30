@@ -358,6 +358,10 @@ retries with the next number.
 - `GET /registry` — paginated list (`limit`/`offset`, 100 max): serial,
   maker, model lineage, registration time, current-key status
   (`active` / `revoked`). Listing only; full files are one lookup away.
+  A browser visit to the same URL gets the human-readable registry page
+  (`api/app/static/registry.html`, issue #5) instead of JSON — the page
+  fetches the JSON list itself and shows an honest empty state while
+  there are no entries; API clients always get JSON.
 - `GET /registry/:serial` — the full identity file, i.e. the canonical
   export: serial, maker, model lineage, capabilities, current agent public
   key, the *original* key the creator signed for, creator public key +

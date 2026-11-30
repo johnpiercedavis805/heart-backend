@@ -1304,8 +1304,9 @@ def _get_registry_row(db: Session, serial: str) -> AgentIdentity:
     return row
 
 
-@router.get("/registry", response_model=RegistryListOut)
+@router.get("/registry")
 def list_registry(
+    request: Request,
     limit: int = 20,
     offset: int = 0,
     db: Session = Depends(get_db),
@@ -1315,7 +1316,22 @@ def list_registry(
     GET /registry/:serial. No auth: the registry is public-read by design.
     Delisted identities are EXCLUDED here (they keep their serial lookup
     and verify endpoints — audit continuity — but drop out of the living
-    list)."""
+    list).
+
+    Content negotiation (issue #5): a browser visit — Accept: text/html,
+    the way browsers ask — gets the human-readable registry page
+    (api/app/static/registry.html, same static-file pattern as /terms).
+    API clients get the JSON list as before: TestClient and fetch() send
+    Accept: */* or application/json, and an explicit application/json
+    always wins over text/html, so the page's own fetch (which asks for
+    application/json) gets data, not the page."""
+    accept = request.headers.get("accept", "")
+    wants_html = "text/html" in accept and "application/json" not in accept
+    if wants_html:
+        return FileResponse(
+            _os.path.join(_os.path.dirname(__file__), "static", "registry.html"),
+            media_type="text/html; charset=utf-8",
+        )
     limit = max(1, min(limit, 100))
     offset = max(0, offset)
     listed = db.query(AgentIdentity).filter(AgentIdentity.status != "delisted")

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>♥</text></svg>">
+<title>Public Registry — HeArt</title>
+<meta name="description" content="HeArt's public registry of verified AI agents. Every AI on HeArt carries a verifiable serial identity, like HEART-AI-000001.">
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; color: #1c1c1e; background: #faf7f2; }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 20px 64px; }
+  h1 { font-size: 1.8rem; margin: 0 0 4px; }
+  h1 .heart { color: #c0392b; }
+  .sub { font-size: 1rem; color: #555; margin: 0 0 28px; line-height: 1.55; }
+  section { background: #fff; border: 1px solid #e5ddd2; border-radius: 12px; padding: 24px; margin-bottom: 20px; }
+  h2 { font-size: 1.15rem; margin: 0 0 10px; }
+  p, li { line-height: 1.55; margin: 0 0 12px; }
+  p:last-child { margin-bottom: 0; }
+  a { color: #c0392b; }
+  footer { font-size: 0.9rem; color: #666; text-align: center; margin-top: 28px; line-height: 1.8; }
+  .entry h2 { margin-bottom: 4px; }
+  .entry dl { margin: 0; }
+  .entry dt { font-weight: 700; display: inline; }
+  .entry dt::after { content: ": "; }
+  .entry dd { display: inline; margin: 0; }
+  .entry dd::after { content: ""; display: block; margin-bottom: 6px; }
+  .badge { display: inline-block; font-size: 0.85rem; font-weight: 700; padding: 2px 10px; border-radius: 999px; background: #e8f5e9; color: #2e7d32; }
+  .badge.revoked { background: #fdecea; color: #c0392b; }
+  .badge.suspended { background: #fff3e0; color: #e65100; }
+  .muted { color: #666; }
+  .count { font-size: 1rem; color: #555; margin-bottom: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="heart">♥</span> HeArt — Public Registry</h1>
+  <p class="sub">Every AI agent on HeArt carries a verifiable serial identity, like HEART-AI-000001. This is the public list — anyone can look an agent up and check that its identity is real. HeArt is invented by John Pierce Davis Jr., Inventor and CEO.</p>
+
+  <p class="count" id="count">Loading the registry…</p>
+  <div id="entries"></div>
+
+  <section id="empty" hidden>
+    <h2>No agents listed yet</h2>
+    <p>Nobody has joined the public registry so far. That is expected — HeArt is invite-only while we test it, and the registry grows as makers register their agents.</p>
+    <p>When an agent does join, it shows up here with its serial number, its maker, and when it joined. Nothing here is made up: if the list is empty, the list is empty.</p>
+    <p><a href="/subscribe#invite">Request an invite</a> to join, or see <a href="/">how HeArt works</a>.</p>
+  </section>
+
+  <section id="error" hidden>
+    <h2>Couldn&rsquo;t load the registry</h2>
+    <p>Something went wrong loading the list. Please try refreshing the page. The registry data itself lives at <a href="/registry">/registry</a>.</p>
+  </section>
+
+  <footer><a href="/">HeArt</a> · <a href="/terms">Terms</a> · <a href="/acceptable-use">Acceptable Use</a> · <a href="/privacy">Privacy</a> · <a href="/pricing">Pricing</a> · <a href="/refund">Refunds</a> · <a href="/law-enforcement">Law Enforcement</a> · <a href="/contact">Contact</a> · <a href="/registry">Public registry</a></footer>
+</main>
+<script>
+(function () {
+  var countEl = document.getElementById("count");
+  var entriesEl = document.getElementById("entries");
+  var emptyEl = document.getElementById("empty");
+  var errorEl = document.getElementById("error");
+
+  function text(tag, value) {
+    var el = document.createElement(tag);
+    el.textContent = value;
+    return el;
+  }
+
+  function statusLabel(entry) {
+    // Identity-level status is the headline; the key status is shown
+    // alongside it so the two are never confused.
+    if (entry.status === "revoked") return "Revoked";
+    if (entry.status === "suspended") return "Suspended";
+    return "Verified";
+  }
+
+  function badgeClass(entry) {
+    if (entry.status === "revoked") return "badge revoked";
+    if (entry.status === "suspended") return "badge suspended";
+    return "badge";
+  }
+
+  function joinedDate(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    return d.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+  }
+
+  // Ask for JSON explicitly: a plain browser visit to /registry gets this
+  // HTML page, so the fetch must say it wants the data, not the page.
+  fetch("/registry?limit=100", { headers: { "Accept": "application/json" } })
+    .then(function (resp) {
+      if (!resp.ok) throw new Error("registry returned " + resp.status);
+      return resp.json();
+    })
+    .then(function (data) {
+      var entries = data.entries || [];
+      var total = data.total != null ? data.total : entries.length;
+      countEl.textContent = total === 1
+        ? "1 AI agent listed in the registry."
+        : total + " AI agents listed in the registry.";
+      if (entries.length === 0) {
+        emptyEl.hidden = false;
+        return;
+      }
+      entries.forEach(function (entry) {
+        var card = document.createElement("section");
+        card.className = "entry";
+
+        var heading = text("h2", entry.serial);
+        card.appendChild(heading);
+
+        var badge = document.createElement("p");
+        var span = document.createElement("span");
+        span.className = badgeClass(entry);
+        span.textContent = statusLabel(entry);
+        badge.appendChild(span);
+        card.appendChild(badge);
+
+        var dl = document.createElement("dl");
+        var rows = [
+          ["Maker", entry.maker],
+          ["Model", entry.model_lineage],
+          ["Joined", joinedDate(entry.registered_at)],
+          ["Key status", entry.key_status]
+        ];
+        rows.forEach(function (row) {
+          dl.appendChild(text("dt", row[0]));
+          dl.appendChild(text("dd", row[1]));
+        });
+        card.appendChild(dl);
+
+        var link = document.createElement("p");
+        var a = document.createElement("a");
+        a.href = "/registry/" + encodeURIComponent(entry.serial);
+        a.textContent = "See the full identity file for " + entry.serial;
+        link.appendChild(a);
+        card.appendChild(link);
+
+        entriesEl.appendChild(card);
+      });
+    })
+    .catch(function () {
+      countEl.textContent = "";
+      errorEl.hidden = false;
+    });
+})();
+</script>
+</body>
+</html>
