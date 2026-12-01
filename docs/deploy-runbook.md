@@ -185,6 +185,21 @@ curl -s $BASE/registry
 #    credit_note.created, customer.subscription.*. Copy the signing
 #    secret into STRIPE_WEBHOOK_SECRET in Render and redeploy.
 #    (Coinbase, when live: $BASE/crypto/webhooks/coinbase.)
+#
+# 3b. Identity webhook wiring (human verification — do this before any
+#    human tries POST /humans/verify): in the Stripe Dashboard →
+#    Developers → Webhooks (TEST mode), add a SECOND endpoint
+#    $BASE/humans/verify/webhook — separate endpoint + separate signing
+#    secret from billing, by design (see
+#    docs/human-verification-stripe-identity.md §7/§8). Subscribe it to
+#    the six identity.verification_session.* events: created, processing,
+#    verified, requires_input, canceled, redacted. Copy its signing
+#    secret into STRIPE_IDENTITY_WEBHOOK_SECRET in Render and redeploy.
+#    Without it the endpoint answers 503 and verification cannot
+#    complete. (Optional: STRIPE_IDENTITY_RETURN_URL — the app deep link
+#    the hosted flow returns to; unset = Stripe's default end screen.)
+#    Identity events sent to the BILLING endpoint are ignored by design
+#    — do not subscribe the billing endpoint to them.
 
 # 4. Test-mode checkout (the first end-to-end payment proof):
 #    - Open the subscribe page in a browser: $BASE/subscribe — it

@@ -677,6 +677,14 @@ def handle_webhook_event(db: Session, event) -> str:
     elif etype == "credit_note.created":
         result = _on_credit_note_created(db, obj)
     else:
+        # NOT a gap: Stripe Identity events (identity.verification_session.*)
+        # are intentionally NOT handled here. They arrive on their own
+        # Dashboard endpoint with their own signing secret
+        # (STRIPE_IDENTITY_WEBHOOK_SECRET) and are dispatched by
+        # app/human_verification.py via POST /humans/verify/webhook — see
+        # docs/human-verification-stripe-identity.md §7. An identity event
+        # that ever reaches this billing endpoint is ignored, never
+        # misrouted into billing state.
         result = "ignored"
     db.commit()
     return result

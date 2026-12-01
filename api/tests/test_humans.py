@@ -587,6 +587,12 @@ def main() -> int:
     check("webhook processing: ignored, no state change",
           r.status_code == 200 and r.json().get("status") == "ignored", f"{r.status_code} {r.text[:120]}")
 
+    obj_created = {"id": karl_session, "object": "verification_session", "status": "created",
+                   "client_reference_id": karl["human_id"]}
+    r = post_identity_webhook(client, "evt_created_karl", "identity.verification_session.created", obj_created, secret=ident_secret)
+    check("webhook created: ignored, no state change",
+          r.status_code == 200 and r.json().get("status") == "ignored", f"{r.status_code} {r.text[:120]}")
+
     obj_unknown = verified_session_obj("vs_test_unknown", "00000000-0000-0000-0000-000000000000", {"day": 1, "month": 1, "year": 1990})
     r = post_identity_webhook(client, "evt_unknown", "identity.verification_session.verified", obj_unknown, secret=ident_secret)
     check("webhook: session HeArt cannot tie to any human -> ignored-no-human, still 200",
